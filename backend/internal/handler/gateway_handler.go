@@ -1241,6 +1241,12 @@ func (h *GatewayHandler) Models(c *gin.Context) {
 		writeModelsList(c, platform, []string{typesafe.JevLatestModel})
 		return
 	}
+	// 2026-12-05：zhipu 组在账号无 model_mapping 时此前落到 claude.DefaultModels，
+	// GLM 池 key 列出一排 Claude 模型，glm-5.4 无处可看。回退到 zhipu 自己的目录。
+	if platform == service.PlatformZhipu {
+		writeModelsList(c, platform, service.DefaultZhipuModelIDs())
+		return
+	}
 
 	writeModelsListResponse(c, claude.DefaultModels)
 }
@@ -1526,6 +1532,8 @@ func defaultModelIDsForPlatform(platform string) []string {
 		return claude.DefaultModelIDs()
 	case service.PlatformGrok:
 		return xai.DefaultModelIDs()
+	case service.PlatformZhipu:
+		return service.DefaultZhipuModelIDs()
 	case service.PlatformOpenCodeGo:
 		return service.DefaultOpenCodeGoModelIDs()
 	case service.PlatformTypeSafe:
