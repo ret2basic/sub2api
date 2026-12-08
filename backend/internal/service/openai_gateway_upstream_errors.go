@@ -447,6 +447,11 @@ func (s *OpenAIGatewayService) newOpenAIAccountFailoverErrorWithClassificationHe
 	shouldDisable bool,
 	retryableOnSameAccount bool,
 ) *UpstreamFailoverError {
+	if isZhipuFairUseLimit(account, statusCode, responseBody) {
+		failure := zhipuFairUseFailure(zhipuFairUseDelay(responseHeaders, time.Now()), statusCode, zhipuFairUseMessage)
+		failure.ResponseBody = responseBody
+		return failure
+	}
 	oauth429Retry := s.shouldRetryOpenAIOAuth429OnSameAccountWithResponse(account, statusCode, shouldDisable, classificationHeaders, responseBody)
 	failoverErr := newOpenAIUpstreamFailoverError(
 		statusCode,

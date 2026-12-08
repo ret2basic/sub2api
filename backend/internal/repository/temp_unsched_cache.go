@@ -14,6 +14,30 @@ const tempUnschedPrefix = "temp_unsched:account:"
 
 const openAIAPIKeyHealthFailurePrefix = "openai_apikey_health:"
 
+// This hold is checked after selection, independently of scheduler availability.
+var extendZhipuFairUseHold = redis.NewScript(`
+	local ttl = redis.call('PTTL', KEYS[1])
+	local minimum = tonumber(ARGV[1])
+	if minimum > ttl then
+		redis.call('SET', KEYS[1], '1', 'PX', minimum)
+		return minimum
+	end
+	return ttl
+`)
+
+func (c *tempUnschedCache) ZhipuFairUseCooldown(ctx context.Context, accountID int64, minimum time.Duration) (time.Duration, error) {
+	key := fmt.Sprintf("zhipu_fair_use:account:%d", accountID)
+	if minimum <= 0 {
+		ttl, err := c.rdb.PTTL(ctx, key).Result()
+		return max(ttl, 0), err
+	}
+	// Redis accepts whole milliseconds. Round up so another gateway cannot
+	// resume a fraction of a millisecond before the upstream deadline.
+	millis := 1 + (minimum-1)/time.Millisecond
+	ms, err := extendZhipuFairUseHold.Run(ctx, c.rdb, []string{key}, int64(millis)).Int64()
+	return time.Duration(ms) * time.Millisecond, err
+}
+
 var openAIAPIKeyHealthFailureScript = redis.NewScript(`
 	local key = KEYS[1]
 	local sequence_key = key .. ':sequence'

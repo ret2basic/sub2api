@@ -1666,6 +1666,11 @@ func (h *OpenAIGatewayHandler) anthropicStreamingAwareError(c *gin.Context, stat
 func (h *OpenAIGatewayHandler) handleAnthropicFailoverExhausted(c *gin.Context, failoverErr *service.UpstreamFailoverError, streamStarted bool) {
 	if failoverErr != nil {
 		copyFailoverRetryAfter(c, failoverErr.ResponseHeaders)
+		if failoverErr.Reason == service.ZhipuFairUseReason {
+			_, errType, _ := h.mapUpstreamError(failoverErr.ClientStatusCode)
+			h.anthropicStreamingAwareError(c, failoverErr.ClientStatusCode, errType, failoverErr.ClientMessage, streamStarted)
+			return
+		}
 	}
 	if failoverErr != nil && failoverErr.IsCredentialFailure() {
 		status, message := credentialFailoverClientResponse(failoverErr)
@@ -3664,6 +3669,11 @@ func (h *OpenAIGatewayHandler) handleFailoverExhausted(c *gin.Context, failoverE
 		return
 	}
 	copyFailoverRetryAfter(c, failoverErr.ResponseHeaders)
+	if failoverErr.Reason == service.ZhipuFairUseReason {
+		_, errType, _ := h.mapUpstreamError(failoverErr.ClientStatusCode)
+		h.handleStreamingAwareError(c, failoverErr.ClientStatusCode, errType, failoverErr.ClientMessage, streamStarted)
+		return
+	}
 	if failoverErr.IsOpenAIRequestBodyTooLarge() {
 		// An operator-configured passthrough rule wins over the built-in body
 		// limit mapping below. Failover on 413 exists because different

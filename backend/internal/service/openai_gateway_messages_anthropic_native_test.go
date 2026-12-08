@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
@@ -42,6 +43,35 @@ func nativeAnthropicGLMTestAccount() *Account {
 	account.Name = "zhipu-native"
 	account.Platform = PlatformZhipu
 	return account
+}
+
+func TestZhipuFairUseMessagesStopsReplayAndHoldsNextRequest(t *testing.T) {
+	for _, body := range []string{`{"error":{"code":"1313","message":"[1313] fair use"}}`, `{"error": {"code": 1313}}`} {
+		rejected := &http.Response{StatusCode: http.StatusTooManyRequests, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}
+		upstream := &httpUpstreamRecorder{responses: []*http.Response{rejected, nativeAnthropicBufferedResponse()}}
+		svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: upstream, rateLimitService: &RateLimitService{}}
+		account := nativeAnthropicGLMTestAccount()
+		input := []byte(`{"model":"glm-5.4","max_tokens":8,"messages":[{"role":"user","content":"test"}]}`)
+		for attempt := 0; attempt < 2; attempt++ {
+			c := adaptiveProtocolTestContext("/v1/messages", input)
+			_, err := svc.ForwardAsAnthropic(context.Background(), c, account, input, "", "")
+			var rejection *UpstreamFailoverError
+			require.ErrorAs(t, err, &rejection)
+			require.Equal(t, ZhipuFairUseReason, rejection.Reason)
+			require.Equal(t, http.StatusTooManyRequests, rejection.StatusCode)
+			require.False(t, rejection.ShouldRetryNextAccount())
+			require.False(t, rejection.RetryableOnSameAccount)
+			require.False(t, rejection.ShouldReportAccountScheduleFailure())
+			require.Equal(t, "300", rejection.ResponseHeaders.Get("Retry-After"))
+			require.Equal(t, attempt == 1, HasOpsClientBusinessLimited(c))
+		}
+		require.Len(t, upstream.requests, 1)
+		require.Nil(t, svc.rateLimitService.zhipuFairUseBlock(context.Background(), &Account{ID: account.ID, Platform: PlatformGrok}))
+		svc.rateLimitService.zhipuFairUseUntil[account.ID] = time.Now().Add(-time.Second)
+		_, err := svc.ForwardAsAnthropic(context.Background(), adaptiveProtocolTestContext("/v1/messages", input), account, input, "", "")
+		require.NoError(t, err)
+		require.Len(t, upstream.requests, 2)
+	}
 }
 
 func nativeAnthropicBufferedResponse() *http.Response {

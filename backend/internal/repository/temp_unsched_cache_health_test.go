@@ -11,6 +11,29 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestZhipuFairUseCooldownSharedExpiry(t *testing.T) {
+	server := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	store := &tempUnschedCache{rdb: client}
+	other := &tempUnschedCache{rdb: client}
+	ctx := context.Background()
+	wait, err := store.ZhipuFairUseCooldown(ctx, 7, 10*time.Minute)
+	require.NoError(t, err)
+	require.Equal(t, 10*time.Minute, wait)
+	server.FastForward(time.Minute)
+	wait, err = other.ZhipuFairUseCooldown(ctx, 7, time.Minute)
+	require.NoError(t, err)
+	require.Equal(t, 9*time.Minute, wait)
+	wait, err = other.ZhipuFairUseCooldown(ctx, 8, 0)
+	require.NoError(t, err)
+	require.Zero(t, wait)
+	server.FastForward(9 * time.Minute)
+	wait, err = other.ZhipuFairUseCooldown(ctx, 7, 0)
+	require.NoError(t, err)
+	require.Zero(t, wait)
+}
+
 func TestOpenAIAPIKeyHealthCacheTripsWithinRollingWindow(t *testing.T) {
 	server := miniredis.RunT(t)
 	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
