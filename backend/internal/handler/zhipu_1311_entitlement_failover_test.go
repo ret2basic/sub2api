@@ -18,6 +18,22 @@ import (
 
 const zhipu1311Body = `{"error":{"code":"1311","message":"当前订阅套餐暂未开放GLM-5.3-FlashX权限"}}`
 
+func TestZhipuFairUseRepliesIncludeRetryAfter(t *testing.T) {
+	h := &OpenAIGatewayHandler{}
+	for _, reply := range []func(*gin.Context, *service.UpstreamFailoverError, bool){h.handleFailoverExhausted, h.handleAnthropicFailoverExhausted} {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+		reply(c, &service.UpstreamFailoverError{
+			StatusCode: 429, ClientStatusCode: 429, Reason: service.ZhipuFairUseReason,
+			ClientMessage: "Zhipu fair-use limit (1313)", ResponseHeaders: http.Header{"Retry-After": {"300"}},
+		}, false)
+		require.Equal(t, 429, rec.Code)
+		require.Equal(t, "300", rec.Header().Get("Retry-After"))
+		require.Contains(t, rec.Body.String(), "1313")
+	}
+}
+
 func TestFailoverZhipu1311ExhaustsImmediatelyWithoutSwitch(t *testing.T) {
 	state := NewFailoverState(10, false)
 	before := state.SwitchCount

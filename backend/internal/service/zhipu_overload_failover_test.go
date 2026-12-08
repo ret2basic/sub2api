@@ -3,9 +3,26 @@ package service
 import (
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
+
+func TestZhipuFairUseHonorsProviderDeadline(t *testing.T) {
+	now := time.Date(2026, 12, 8, 0, 0, 0, 0, time.UTC)
+	for _, header := range []string{"1800", now.Add(30 * time.Minute).Format(http.TimeFormat)} {
+		require.Equal(t, 30*time.Minute, zhipuFairUseDelay(http.Header{"Retry-After": {header}}, now))
+	}
+	for _, header := range []string{"", "invalid", "-3"} {
+		require.Equal(t, zhipuFairUseDefault, zhipuFairUseDelay(http.Header{"Retry-After": {header}}, now))
+	}
+	account := &Account{Platform: PlatformZhipu}
+	for _, body := range []string{`{"error":{"code":13130}}`, `{"error":{"message":"1313"}}`, `{"echo":{"error":{"code":1313}}}`} {
+		require.False(t, isZhipuFairUseLimit(account, 429, []byte(body)))
+	}
+	require.False(t, isZhipuFairUseLimit(&Account{Platform: PlatformGrok}, 429, []byte(`{"error":{"code":1313}}`)))
+	require.False(t, isZhipuFairUseLimit(account, 500, []byte(`{"error":{"code":1313}}`)))
+}
 
 func TestZhipuModelOverloadStopsAccountFailover(t *testing.T) {
 	service := &OpenAIGatewayService{}
