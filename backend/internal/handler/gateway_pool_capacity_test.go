@@ -206,3 +206,36 @@ func TestPoolCapacityHandlerReportsModelBuckets(t *testing.T) {
 		}
 	}
 }
+
+// 2026-12-08：冷却中的智谱号已由容量服务从 ConcurrencyMax 里扣掉，响应带出个数，推荐值按扣后的容量算。
+func TestPoolCapacityHandlerReportsFairUseHeldAccounts(t *testing.T) {
+	groupID := int64(9)
+	apiKey := &service.APIKey{GroupID: &groupID, Group: &service.Group{ID: groupID, Platform: service.PlatformZhipu}}
+	h := &GatewayHandler{groupCapacity: &stubPoolCapacityReader{summary: service.GroupCapacitySummary{
+		ConcurrencyMax:        42,
+		ConcurrencyMaxByModel: map[string]int{"glm-5.4": 42},
+		FairUseHeldAccounts:   3,
+	}}}
+	rec := requestPoolCapacityForTest(h, apiKey)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+	var body map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode body: %v", err)
+	}
+	if body["fair_use_held_accounts"] != float64(3) || body["available_slots"] != float64(42) || body["recommended_max_concurrency"] != float64(33) {
+		t.Fatalf("unexpected body: %s", rec.Body.String())
+	}
+
+	// 没有冷却号时不带这个字段，旧客户端看到的响应不变。
+	h = &GatewayHandler{groupCapacity: &stubPoolCapacityReader{summary: service.GroupCapacitySummary{ConcurrencyMax: 60}}}
+	rec = requestPoolCapacityForTest(h, apiKey)
+	body = map[string]any{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode body: %v", err)
+	}
+	if _, ok := body["fair_use_held_accounts"]; ok {
+		t.Fatalf("fair_use_held_accounts should be omitted when nothing is held: %s", rec.Body.String())
+	}
+}

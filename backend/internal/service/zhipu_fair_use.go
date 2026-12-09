@@ -66,6 +66,15 @@ func (s *RateLimitService) zhipuFairUseCooldown(ctx context.Context, id int64, m
 	return local, err
 }
 
+// zhipuFairUseRemaining reads the remaining hold without extending it. Selection
+// and pool-capacity use it to keep new sessions off held accounts.
+func (s *RateLimitService) zhipuFairUseRemaining(ctx context.Context, accountID int64) (time.Duration, error) {
+	if s == nil {
+		return 0, nil
+	}
+	return s.zhipuFairUseCooldown(ctx, accountID, 0)
+}
+
 func (s *RateLimitService) holdZhipuFairUse(ctx context.Context, account *Account, headers http.Header) {
 	wait, err := s.zhipuFairUseCooldown(ctx, account.ID, zhipuFairUseDelay(headers, time.Now()))
 	if err != nil {
