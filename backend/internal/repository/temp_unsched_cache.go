@@ -38,6 +38,67 @@ func (c *tempUnschedCache) ZhipuFairUseCooldown(ctx context.Context, accountID i
 	return time.Duration(ms) * time.Millisecond, err
 }
 
+// strikeZhipuFairUse 记一次 1313 判定（KEYS[1] 冷却键，KEYS[2] 7 天计数键；ARGV[1] 上游下限毫秒，
+// ARGV[2] 计数有效期毫秒，ARGV[3..] 阶梯毫秒）。号还在冷却：同一次判定陆续回来的 1313，只按上游下限
+// 延长、不加计数，返回 {剩余, 当前计数, 0}。否则计数加一、续期，按阶梯和上游下限取大者冷却，
+// 返回 {冷却, 计数, 1}。
+var strikeZhipuFairUse = redis.NewScript(`
+	local floor = tonumber(ARGV[1])
+	local ttl = redis.call('PTTL', KEYS[1])
+	if ttl > 0 then
+		if floor > ttl then
+			redis.call('SET', KEYS[1], '1', 'PX', floor)
+			ttl = floor
+		end
+		return {ttl, tonumber(redis.call('GET', KEYS[2]) or '0'), 0}
+	end
+	local strikes = redis.call('INCR', KEYS[2])
+	redis.call('PEXPIRE', KEYS[2], tonumber(ARGV[2]))
+	local steps = #ARGV - 2
+	local idx = strikes
+	if idx > steps then
+		idx = steps
+	end
+	local hold = tonumber(ARGV[2 + idx])
+	if floor > hold then
+		hold = floor
+	end
+	redis.call('SET', KEYS[1], '1', 'PX', hold)
+	return {hold, strikes, 1}
+`)
+
+func (c *tempUnschedCache) ZhipuFairUseStrike(ctx context.Context, accountID int64, floor time.Duration, ladder []time.Duration, window time.Duration) (time.Duration, int64, error) {
+	if len(ladder) == 0 {
+		return 0, 0, fmt.Errorf("zhipu fair-use ladder is empty")
+	}
+	keys := []string{
+		fmt.Sprintf("zhipu_fair_use:account:%d", accountID),
+		fmt.Sprintf("zhipu_fair_use:strikes:%d", accountID),
+	}
+	// 上游下限向上取整到毫秒，与 ZhipuFairUseCooldown 一致。
+	floorMillis := int64(0)
+	if floor > 0 {
+		floorMillis = int64(1 + (floor-1)/time.Millisecond)
+	}
+	args := []any{floorMillis, int64(window / time.Millisecond)}
+	for _, step := range ladder {
+		args = append(args, int64(step/time.Millisecond))
+	}
+	res, err := strikeZhipuFairUse.Run(ctx, c.rdb, keys, args...).Int64Slice()
+	if err != nil {
+		return 0, 0, err
+	}
+	if len(res) < 2 {
+		return 0, 0, fmt.Errorf("zhipu fair-use strike: unexpected reply %v", res)
+	}
+	strikes := res[1]
+	if len(res) > 2 && res[2] == 0 {
+		// 这次没加计数（号还在冷却），对调用方报 0，日志里不重复记成新判定。
+		strikes = 0
+	}
+	return time.Duration(res[0]) * time.Millisecond, strikes, nil
+}
+
 var openAIAPIKeyHealthFailureScript = redis.NewScript(`
 	local key = KEYS[1]
 	local sequence_key = key .. ':sequence'

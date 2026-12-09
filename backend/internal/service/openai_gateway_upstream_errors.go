@@ -448,7 +448,12 @@ func (s *OpenAIGatewayService) newOpenAIAccountFailoverErrorWithClassificationHe
 	retryableOnSameAccount bool,
 ) *UpstreamFailoverError {
 	if isZhipuFairUseLimit(account, statusCode, responseBody) {
-		failure := zhipuFairUseFailure(zhipuFairUseDelay(responseHeaders, time.Now()), statusCode, zhipuFairUseMessage)
+		// 冷却已由 handleOpenAIAccountUpstreamError 按阶梯记好，客户端拿到的 Retry-After 跟它一致。
+		wait := zhipuFairUseDelay(responseHeaders, time.Now())
+		if held, _ := s.rateLimitService.zhipuFairUseRemaining(context.Background(), account.ID); held > wait {
+			wait = held
+		}
+		failure := zhipuFairUseFailure(wait, statusCode, zhipuFairUseMessage)
 		failure.ResponseBody = responseBody
 		return failure
 	}

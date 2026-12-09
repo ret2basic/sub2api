@@ -92,19 +92,37 @@ func (s *RateLimitService) handleCNProviderQuotaExhausted403(
 	s.setCNProviderTempUnschedulable(ctx, account, until, cnQuotaExhaustedReasonPrefix, reason, "cn_quota_exhausted_temp_unschedulable")
 }
 
-// zhipuTransientRateLimitCooldown 识别智谱的瞬时限流 429：1113（并发数量超过上限）
-// 与 1302（请求频率超上限）。这两类是分钟级瞬时约束，与 5h/weekly 配额窗口无关；
-// 若套用窗口重置点会把账号停调数小时乃至数天（2026-09-15 GLM 池 3 天冷却事故）。
-// 返回 0 表示未命中。
+// zhipuTransientRateLimitCooldown 识别智谱 1113 并给出临时停调时长；1302 见 zhipuRateLimitBackoff。
+// 不套用 5h/weekly 窗口重置点（2026-09-15 GLM 池 3 天冷却事故）。返回 0 表示未命中。
+//
+// 1113 原先按「并发数量超过上限」停调 10 分钟。网关库里 11-22 以来的 1113 原文全是
+// 「余额不足或无可用资源包,请充值」：号上没有有效套餐（payg-1/2/3 11-22 断档，payg-5 12-05 起），
+// 续费前不会自己好。停调 10 分钟意味着每 10 分钟再往没套餐的号上发一次请求，2026-12-09 起
+// 这类原文停调 6 小时；续费后在管理台清掉临时停调即可立刻放回。其他原文的 1113 仍按 10 分钟。
+const (
+	zhipuNoPlanCooldown           = 6 * time.Hour
+	zhipuTransientConcurrencyHold = 10 * time.Minute
+)
+
 func zhipuTransientRateLimitCooldown(responseBody []byte) time.Duration {
 	if len(responseBody) == 0 {
 		return 0
 	}
 	if jsonErrorCodeIs(responseBody, "1113") {
-		return 10 * time.Minute
+		if zhipuNoPlanMessage(responseBody) {
+			return zhipuNoPlanCooldown
+		}
+		return zhipuTransientConcurrencyHold
 	}
 	// 1302 不在这里停调：见 zhipuRateLimitBackoff（2026-11-28）。
 	return 0
+}
+
+// zhipuNoPlanMessage 判断 1113 的原文是不是「余额不足或无可用资源包」（号上没有有效套餐）。
+func zhipuNoPlanMessage(responseBody []byte) bool {
+	msg := string(responseBody)
+	return strings.Contains(msg, "余额不足") || strings.Contains(msg, "无可用资源包") ||
+		strings.Contains(msg, "资源包") && strings.Contains(msg, "充值")
 }
 
 // zhipuRateLimitBackoff 判断智谱 1302（这个号请求频率超限）要不要只让客户端退避、不动账号状态。

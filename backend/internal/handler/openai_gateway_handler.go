@@ -1324,6 +1324,9 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 	sessionHash := h.gatewayService.GenerateSessionHash(c, body)
 	promptCacheKey := h.gatewayService.ExtractSessionID(c, body)
 	sessionHash, promptCacheKey = resolveOpenAIMessagesMetadataSession(c, sessionHash, promptCacheKey, reqModel, body)
+	if openAIMessagesSessionIsImplicit(c, sessionHash, promptCacheKey, body) {
+		c.Request = c.Request.WithContext(service.WithZhipuImplicitSession(c.Request.Context()))
+	}
 	if h.rejectIfCyberSessionBlocked(c, apiKey, body, reqModel, cyberBlockFormatAnthropic) {
 		return
 	}
@@ -1628,6 +1631,16 @@ func resolveOpenAIMessagesMetadataSession(c *gin.Context, sessionHash, promptCac
 		sessionHash = service.DeriveSessionHashFromSeed(seed)
 	}
 	return sessionHash, promptCacheKey
+}
+
+// openAIMessagesSessionIsImplicit 判断会话哈希是不是只能按请求内容算：客户端没带会话 ID 头、
+// prompt_cache_key、Claude Code 会话头，也没带 metadata.user_id（contract-saber 的 httpx 直调就是这样）。
+// 这样的请求不占智谱号的会话名额，绑定的号在 1313 冷却时也改选别的号（见 service.WithZhipuImplicitSession）。
+func openAIMessagesSessionIsImplicit(c *gin.Context, sessionHash, promptCacheKey string, body []byte) bool {
+	if sessionHash == "" || promptCacheKey != "" || service.ClaudeCodeSessionIDFromHeader(c) != "" {
+		return false
+	}
+	return strings.TrimSpace(gjson.GetBytes(body, "metadata.user_id").String()) == ""
 }
 
 // anthropicErrorResponse writes an error in Anthropic Messages API format.

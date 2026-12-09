@@ -62,7 +62,7 @@ func TestZhipuFairUseMessagesStopsReplayAndHoldsNextRequest(t *testing.T) {
 			require.False(t, rejection.ShouldRetryNextAccount())
 			require.False(t, rejection.RetryableOnSameAccount)
 			require.False(t, rejection.ShouldReportAccountScheduleFailure())
-			require.Equal(t, "300", rejection.ResponseHeaders.Get("Retry-After"))
+			require.Equal(t, "3600", rejection.ResponseHeaders.Get("Retry-After"), "the first strike holds for an hour")
 			require.Equal(t, attempt == 1, HasOpsClientBusinessLimited(c))
 		}
 		require.Len(t, upstream.requests, 1)
