@@ -57,7 +57,8 @@ func (s *OpenAIGatewayService) avoidZhipuFairUseHolds(
 			slog.Info("zhipu_fair_use.all_candidates_held", "skipped", skipped)
 			return selectFn(excludedIDs)
 		}
-		if isStickySelection(selection, decision) {
+		// 内容哈希派生的会话（客户端没带会话 ID）不算绑定：智谱看不到会话，改选别的号不会让同一会话跨号。
+		if isStickySelection(selection, decision) && !zhipuImplicitSession(ctx) {
 			return selection, decision, nil
 		}
 		wait := s.zhipuFairUseHoldFor(ctx, selection.Account)

@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
@@ -44,7 +45,7 @@ func zhipuSessionCapApplies(account *Account) bool {
 
 // admitZhipuSession 在选中的号上登记会话。返回 false 表示这个号已经服务满了别的会话。
 func (s *OpenAIGatewayService) admitZhipuSession(ctx context.Context, account *Account, sessionHash string) bool {
-	if s == nil || s.sessionLimitCache == nil || sessionHash == "" || !zhipuSessionCapApplies(account) {
+	if s == nil || s.sessionLimitCache == nil || sessionHash == "" || !zhipuSessionCapApplies(account) || zhipuImplicitSession(ctx) {
 		return true
 	}
 	idle := time.Duration(account.GetSessionIdleTimeoutMinutes()) * time.Minute
@@ -74,13 +75,80 @@ func (s *OpenAIGatewayService) selectAccountWithSchedulerAdmitted(
 	previousResponseCanMove bool,
 	useUpstreamTokenCost bool,
 ) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
-	return s.admitZhipuSessionSelection(ctx, sessionHash, excludedIDs,
-		func(excluded map[int64]struct{}) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
-			return s.avoidZhipuFairUseHolds(ctx, excluded,
+	return s.waitZhipuSessionSlot(ctx, zhipuSessionCapWait, zhipuSessionCapPoll,
+		func() (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
+			return s.admitZhipuSessionSelection(ctx, sessionHash, excludedIDs,
 				func(excluded map[int64]struct{}) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
-					return s.selectAccountWithSchedulerBySize(ctx, groupID, previousResponseID, sessionHash, requestedModel, excluded, requiredTransport, requiredCapability, requiredImageCapability, requireCompact, platform, previousResponseCanMove, useUpstreamTokenCost)
+					return s.avoidZhipuFairUseHolds(ctx, excluded,
+						func(excluded map[int64]struct{}) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
+							return s.selectAccountWithSchedulerBySize(ctx, groupID, previousResponseID, sessionHash, requestedModel, excluded, requiredTransport, requiredCapability, requiredImageCapability, requireCompact, platform, previousResponseCanMove, useUpstreamTokenCost)
+						})
 				})
 		})
+}
+
+// 会话名额满时排队（2026-12-09，fuhrer 分支）。
+//
+// 每号同时服务的会话有上限（max_sessions），会话最后一次请求后空闲 session_idle_timeout_minutes
+// 才让出名额。dlt、zk 的 worker 一个 `claude -p` 就是一个会话，跑完以后名额还要占到空闲超时。
+// 原先所有号都满时立刻回「无可用账号」，worker 直接失败；现在新会话最多等 zhipuSessionCapWait，
+// 每 zhipuSessionCapPoll 重新选一次号，有名额空出来就接着走。等待期间不占任何号的并发槽位，
+// 客户端断开就停。
+var (
+	zhipuSessionCapWait = 2 * time.Minute
+	zhipuSessionCapPoll = 3 * time.Second
+)
+
+// waitZhipuSessionSlot 反复调用 attempt，直到它不再因为会话名额全满而失败，或者等满 wait。
+func (s *OpenAIGatewayService) waitZhipuSessionSlot(
+	ctx context.Context,
+	wait, poll time.Duration,
+	attempt func() (*AccountSelectionResult, OpenAIAccountScheduleDecision, error),
+) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
+	start := time.Now()
+	for tries := 1; ; tries++ {
+		selection, decision, err := attempt()
+		if !errors.Is(err, errZhipuSessionCapReached) {
+			if tries > 1 && err == nil {
+				slog.Info("zhipu_session_cap.admitted_after_wait", "waited", time.Since(start).Round(time.Second), "tries", tries)
+			}
+			return selection, decision, err
+		}
+		if poll <= 0 || time.Since(start)+poll > wait {
+			slog.Warn("zhipu_session_cap.wait_exhausted", "waited", time.Since(start).Round(time.Second), "tries", tries)
+			return selection, decision, err
+		}
+		if tries == 1 {
+			slog.Info("zhipu_session_cap.waiting", "max_wait", wait)
+		}
+		timer := time.NewTimer(poll)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return selection, decision, err
+		case <-timer.C:
+		}
+	}
+}
+
+// zhipuImplicitSessionKey 标记这个请求的会话哈希是按请求内容算出来的：客户端没带会话 ID
+// （contract-saber 的 httpx 直调就是这样）。智谱那边看不到会话，网关这边每条请求都算一个新会话。
+type zhipuImplicitSessionKey struct{}
+
+// WithZhipuImplicitSession 由 Messages 入口在客户端没带会话 ID 时调用。这样的请求：
+//   - 不占会话名额（否则每条请求占一个名额、空闲 15 分钟才让出，11-29 保号期 contract 的请求
+//     就这样把 tier 0 号的名额占满了）；
+//   - 内容哈希碰巧绑在 1313 冷却中的号上时照新会话处理，改选别的号，不陪着等几个小时。
+func WithZhipuImplicitSession(ctx context.Context) context.Context {
+	return context.WithValue(ctx, zhipuImplicitSessionKey{}, true)
+}
+
+func zhipuImplicitSession(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(zhipuImplicitSessionKey{}).(bool)
+	return v
 }
 
 // admitZhipuSessionSelection 是会话上限的重选循环，selectFn 按给定的排除集选一次号。

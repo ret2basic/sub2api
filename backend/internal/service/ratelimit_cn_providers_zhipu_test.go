@@ -48,6 +48,12 @@ func TestZhipuTransientRateLimitCooldown(t *testing.T) {
 		want time.Duration
 	}{
 		{
+			// 网关库里 11-22 以来的 1113 原文全是这一句：号上没有有效套餐。
+			name: "1113 no plan",
+			body: []byte(`{"error":{"code":"1113","message":"余额不足或无可用资源包,请充值。"}}`),
+			want: 6 * time.Hour,
+		},
+		{
 			name: "1113 concurrency string code",
 			body: []byte(`{"error":{"code":"1113","message":"您当前的使用量或并发量已达到上限"}}`),
 			want: 10 * time.Minute,

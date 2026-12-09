@@ -22,6 +22,7 @@ import (
 type RateLimitService struct {
 	zhipuFairUseMu        sync.Mutex
 	zhipuFairUseUntil     map[int64]time.Time
+	zhipuFairUseStrikes   map[int64][]time.Time
 	accountRepo           AccountRepository
 	usageRepo             UsageLogRepository
 	cfg                   *config.Config
