@@ -47,29 +47,42 @@ func (s *OpenAIGatewayService) avoidZhipuFairUseHolds(
 ) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
 	excluded := excludedIDs
 	skipped := 0
+	var heldIDs map[int64]struct{}
+	restrictedSkipped := false
 	for {
 		selection, decision, err := selectFn(excluded)
 		if err != nil || selection == nil || selection.Account == nil {
 			if skipped == 0 {
 				return selection, decision, err
 			}
-			// 能用的号全在冷却：照旧选号，由派发前的闸门回 429 和剩余冷却时间。
+			// 能用的号全在停用或单路：先找单路的号，全部停用时照旧选号，由派发前的闸门回 429 和剩余停用时间。
 			slog.Info("zhipu_fair_use.all_candidates_held", "skipped", skipped)
-			return selectFn(excludedIDs)
+			return s.zhipuFairUseFallback(excludedIDs, heldIDs, restrictedSkipped, selectFn)
 		}
 		// 内容哈希派生的会话（客户端没带会话 ID）不算绑定：智谱看不到会话，改选别的号不会让同一会话跨号。
 		if isStickySelection(selection, decision) && !zhipuImplicitSession(ctx) {
 			return selection, decision, nil
 		}
 		wait := s.zhipuFairUseHoldFor(ctx, selection.Account)
-		if wait <= 0 {
+		restricted := wait <= 0 && s.zhipuRestrictedFor(ctx, selection.Account)
+		if wait <= 0 && !restricted {
 			return selection, decision, nil
 		}
 		if selection.ReleaseFunc != nil {
 			selection.ReleaseFunc()
 		}
 		id := selection.Account.ID
-		slog.Info("zhipu_fair_use.skip_held_account", "account_id", id, "remaining", wait.Round(time.Second), "pass", skipped)
+		if restricted {
+			// 单路的号不接新会话（2026-12-09，zhipu_envelope.go）。
+			restrictedSkipped = true
+			slog.Info("zhipu_fair_use.skip_restricted_account", "account_id", id, "pass", skipped)
+		} else {
+			if heldIDs == nil {
+				heldIDs = make(map[int64]struct{})
+			}
+			heldIDs[id] = struct{}{}
+			slog.Info("zhipu_fair_use.skip_held_account", "account_id", id, "remaining", wait.Round(time.Second), "pass", skipped)
+		}
 		if skipped == 0 {
 			excluded = cloneExcludedAccountIDs(excludedIDs)
 			if excluded == nil {
@@ -77,9 +90,34 @@ func (s *OpenAIGatewayService) avoidZhipuFairUseHolds(
 			}
 		}
 		if _, dup := excluded[id]; dup || skipped+1 >= maxZhipuFairUseAvoidPasses {
-			return selectFn(excludedIDs)
+			return s.zhipuFairUseFallback(excludedIDs, heldIDs, restrictedSkipped, selectFn)
 		}
 		excluded[id] = struct{}{}
 		skipped++
 	}
+}
+
+// zhipuFairUseFallback 在能用的号都停用或单路时选号：先排除停用的号，让新会话落到单路的号上排队用那 1 路；
+// 全部停用时照旧选号，由派发前的闸门回 429 和剩余停用时间。
+func (s *OpenAIGatewayService) zhipuFairUseFallback(
+	excludedIDs map[int64]struct{},
+	heldIDs map[int64]struct{},
+	restrictedSkipped bool,
+	selectFn func(excluded map[int64]struct{}) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error),
+) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
+	if restrictedSkipped && len(heldIDs) > 0 {
+		withoutHeld := cloneExcludedAccountIDs(excludedIDs)
+		if withoutHeld == nil {
+			withoutHeld = make(map[int64]struct{}, len(heldIDs))
+		}
+		for id := range heldIDs {
+			withoutHeld[id] = struct{}{}
+		}
+		selection, decision, err := selectFn(withoutHeld)
+		if err == nil && selection != nil && selection.Account != nil {
+			slog.Info("zhipu_fair_use.new_session_on_restricted_account", "account_id", selection.Account.ID)
+			return selection, decision, nil
+		}
+	}
+	return selectFn(excludedIDs)
 }

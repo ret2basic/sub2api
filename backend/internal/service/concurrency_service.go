@@ -72,6 +72,12 @@ type ScopedAccountConcurrencyCache interface {
 	GetAccountsLoadBatchScoped(ctx context.Context, accounts []AccountWithConcurrency, scope string) (map[int64]*AccountLoadInfo, error)
 }
 
+// EnvelopeAccountConcurrencyCache 在分桶占槽时同时检查同一账号若干分桶加起来的在途数（2026-12-09，
+// 智谱号全模型合计上限，见 zhipu_envelope.go）。未实现它的 cache 只按分桶上限占槽。
+type EnvelopeAccountConcurrencyCache interface {
+	AcquireAccountSlotEnvelope(ctx context.Context, accountID int64, scope string, scopeCap int, siblings []string, totalCap int, requestID string) (bool, error)
+}
+
 // ScopedAccountConcurrencyReader 是分桶槽位的只读扩展，供分组容量汇总使用。
 // 未实现它的 cache 视为没有分桶占用，容量汇总保持原行为。
 type ScopedAccountConcurrencyReader interface {
@@ -247,6 +253,8 @@ const (
 // ConcurrencyService 管理账号和用户的并发限制。
 type ConcurrencyService struct {
 	cache ConcurrencyCache
+	// slotEnvelope 给出分桶占槽时的合计上限（nil 表示没有）；启动时设置一次，见 SetAccountSlotEnvelope。
+	slotEnvelope atomic.Pointer[AccountSlotEnvelope]
 
 	accountLoadCacheTTL atomic.Int64
 	accountLoadCacheMu  sync.RWMutex
@@ -413,7 +421,13 @@ func (s *ConcurrencyService) AcquireAccountSlotScoped(ctx context.Context, accou
 
 	requestID := generateRequestID()
 
-	acquired, err := scoped.AcquireAccountSlotScoped(ctx, accountID, scope, maxConcurrency, requestID)
+	var acquired bool
+	var err error
+	if siblings, totalCap, ok := s.accountSlotEnvelope(ctx, accountID, scope); ok {
+		acquired, err = s.cache.(EnvelopeAccountConcurrencyCache).AcquireAccountSlotEnvelope(ctx, accountID, scope, maxConcurrency, siblings, totalCap, requestID)
+	} else {
+		acquired, err = scoped.AcquireAccountSlotScoped(ctx, accountID, scope, maxConcurrency, requestID)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -894,4 +908,32 @@ func (s *ConcurrencyService) GetAccountConcurrencyBatch(ctx context.Context, acc
 	defer cancel()
 
 	return s.cache.GetAccountConcurrencyBatch(redisCtx, accountIDs)
+}
+
+// SetAccountSlotEnvelope 设置分桶占槽时的合计上限（nil 表示取消）。
+func (s *ConcurrencyService) SetAccountSlotEnvelope(envelope AccountSlotEnvelope) {
+	if s == nil {
+		return
+	}
+	if envelope == nil {
+		s.slotEnvelope.Store(nil)
+		return
+	}
+	s.slotEnvelope.Store(&envelope)
+}
+
+// accountSlotEnvelope 返回这次占槽要一起计数的兄弟分桶和合计上限；cache 不支持合计检查时 ok=false。
+func (s *ConcurrencyService) accountSlotEnvelope(ctx context.Context, accountID int64, scope string) ([]string, int, bool) {
+	envelope := s.slotEnvelope.Load()
+	if envelope == nil || *envelope == nil {
+		return nil, 0, false
+	}
+	if _, ok := s.cache.(EnvelopeAccountConcurrencyCache); !ok {
+		return nil, 0, false
+	}
+	siblings, totalCap, ok := (*envelope)(ctx, accountID, scope)
+	if !ok || totalCap <= 0 {
+		return nil, 0, false
+	}
+	return siblings, totalCap, true
 }
