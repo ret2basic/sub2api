@@ -42,9 +42,12 @@ type poolCapacityResponse struct {
 	ConcurrencyUsedByModel map[string]int `json:"concurrency_used_by_model,omitempty"`
 	// AvailableSlotsByModel / RecommendedMaxConcurrencyByModel 是各模型分桶的容量与推荐并发，
 	// 口径同 available_slots / recommended_max_concurrency，供工具按桶算余量（2026-11-02）。
-	AvailableSlotsByModel            map[string]int            `json:"available_slots_by_model,omitempty"`
-	RecommendedMaxConcurrencyByModel map[string]int            `json:"recommended_max_concurrency_by_model,omitempty"`
-	Quota                            *service.PoolQuotaSummary `json:"quota"`
+	AvailableSlotsByModel            map[string]int `json:"available_slots_by_model,omitempty"`
+	RecommendedMaxConcurrencyByModel map[string]int `json:"recommended_max_concurrency_by_model,omitempty"`
+	// FairUseHeldAccounts 是正在 1313 冷却、不接新会话的智谱号个数，它们的槽位已从
+	// available_slots 和各分桶容量里扣掉（2026-12-08）。
+	FairUseHeldAccounts int                       `json:"fair_use_held_accounts,omitempty"`
+	Quota               *service.PoolQuotaSummary `json:"quota"`
 }
 
 // buildPoolCapacityRecommended 从可调度槽位数推导推荐总并发：
@@ -109,6 +112,7 @@ func (h *GatewayHandler) PoolCapacity(c *gin.Context) {
 		ConcurrencyUsedByModel:           summary.ConcurrencyUsedByModel,
 		AvailableSlotsByModel:            summary.ConcurrencyMaxByModel,
 		RecommendedMaxConcurrencyByModel: recommendationsByModel(summary.ConcurrencyMaxByModel),
+		FairUseHeldAccounts:              summary.FairUseHeldAccounts,
 		Quota:                            quota,
 	})
 }

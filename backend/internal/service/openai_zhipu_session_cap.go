@@ -56,8 +56,9 @@ func (s *OpenAIGatewayService) admitZhipuSession(ctx context.Context, account *A
 	return allowed
 }
 
-// selectAccountWithSchedulerAdmitted 在 selectAccountWithSchedulerBySize 外面加智谱会话上限：
-// 选中的号满了，就释放刚占的槽位、排除这个号再选。非智谱号和没设上限的号不受影响。
+// selectAccountWithSchedulerAdmitted 在 selectAccountWithSchedulerBySize 外面加两层智谱选号规则：
+// 新会话绕开 1313 冷却中的号（openai_zhipu_fair_use_select.go），再过会话上限：选中的号满了，
+// 就释放刚占的槽位、排除这个号再选。非智谱号和没设上限的号不受影响。
 func (s *OpenAIGatewayService) selectAccountWithSchedulerAdmitted(
 	ctx context.Context,
 	groupID *int64,
@@ -75,7 +76,10 @@ func (s *OpenAIGatewayService) selectAccountWithSchedulerAdmitted(
 ) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
 	return s.admitZhipuSessionSelection(ctx, sessionHash, excludedIDs,
 		func(excluded map[int64]struct{}) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
-			return s.selectAccountWithSchedulerBySize(ctx, groupID, previousResponseID, sessionHash, requestedModel, excluded, requiredTransport, requiredCapability, requiredImageCapability, requireCompact, platform, previousResponseCanMove, useUpstreamTokenCost)
+			return s.avoidZhipuFairUseHolds(ctx, excluded,
+				func(excluded map[int64]struct{}) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
+					return s.selectAccountWithSchedulerBySize(ctx, groupID, previousResponseID, sessionHash, requestedModel, excluded, requiredTransport, requiredCapability, requiredImageCapability, requireCompact, platform, previousResponseCanMove, useUpstreamTokenCost)
+				})
 		})
 }
 

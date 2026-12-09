@@ -27,6 +27,9 @@ type GroupCapacitySummary struct {
 	// ConcurrencyMaxByModel 是各模型分桶的容量：该模型所属平台的可调度账号上，每号
 	// 模型上限之和。只在单分组汇总（pool-capacity 用的 GetGroupCapacityByID）里给出。
 	ConcurrencyMaxByModel map[string]int `json:"concurrency_max_by_model,omitempty"`
+	// FairUseHeldAccounts 是正在 1313 冷却的智谱号个数（2026-12-08）。这些号不接新会话，
+	// 单分组汇总的 ConcurrencyMax、ConcurrencyMaxByModel 不算它们的槽位。
+	FairUseHeldAccounts int `json:"fair_use_held_accounts,omitempty"`
 }
 
 // GroupAccountCapacityRow is the lightweight account projection needed for
@@ -61,6 +64,13 @@ type GroupCapacityService struct {
 	// countedScopes 是 gateway.scheduling.model_concurrency_counted：非 nil 时只有列在
 	// 里面的分桶计入 ConcurrencyUsed；nil 沿用旧规则（见 countsTowardPoolUsed）。
 	countedScopes map[string]struct{}
+	// fairUseHolds 读智谱号剩余的 1313 冷却（*RateLimitService）；nil 时不扣。
+	fairUseHolds zhipuFairUseHoldReader
+}
+
+// zhipuFairUseHoldReader 只读智谱号剩余的 1313 冷却，*RateLimitService 实现它。
+type zhipuFairUseHoldReader interface {
+	zhipuFairUseRemaining(ctx context.Context, accountID int64) (time.Duration, error)
 }
 
 // NewGroupCapacityService creates a new GroupCapacityService.
@@ -90,13 +100,46 @@ func ProvideGroupCapacityService(
 	sessionLimitCache SessionLimitCache,
 	rpmCache RPMCache,
 	cfg *config.Config,
+	rateLimitService *RateLimitService,
 ) *GroupCapacityService {
 	s := NewGroupCapacityService(accountRepo, groupRepo, concurrencyService, sessionLimitCache, rpmCache)
 	if cfg != nil {
 		s.SetModelConcurrency(cfg.Gateway.Scheduling.ModelConcurrency)
 		s.SetCountedModelScopes(cfg.Gateway.Scheduling.ModelConcurrencyCounted)
 	}
+	if rateLimitService != nil {
+		s.SetZhipuFairUseHoldReader(rateLimitService)
+	}
 	return s
+}
+
+// SetZhipuFairUseHoldReader 注入 1313 冷却的读取方。pool-capacity 据此把冷却中的智谱号
+// 从可用容量里扣掉，各工具看到 GLM 余量变小，就少派 GLM、多走 Grok（2026-12-08）。
+func (s *GroupCapacityService) SetZhipuFairUseHoldReader(reader zhipuFairUseHoldReader) {
+	if s != nil {
+		s.fairUseHolds = reader
+	}
+}
+
+// zhipuFairUseHeld 返回正在 1313 冷却的智谱号。读冷却出错的号按没冷却算：容量只是提示，
+// 派发前的闸门会再查一次。
+func (s *GroupCapacityService) zhipuFairUseHeld(ctx context.Context, accounts []Account) map[int64]struct{} {
+	if s.fairUseHolds == nil {
+		return nil
+	}
+	var held map[int64]struct{}
+	for i := range accounts {
+		if !accounts[i].IsZhipu() {
+			continue
+		}
+		if wait, _ := s.fairUseHolds.zhipuFairUseRemaining(ctx, accounts[i].ID); wait > 0 {
+			if held == nil {
+				held = map[int64]struct{}{}
+			}
+			held[accounts[i].ID] = struct{}{}
+		}
+	}
+	return held
 }
 
 // SetModelConcurrency 设置按模型分桶的每号槽位上限（模型 → 上限）。
@@ -441,10 +484,17 @@ func (s *GroupCapacityService) GetGroupCapacityByID(ctx context.Context, groupID
 	var concurrencyMax, sessionsMax, rpmMax int
 
 	accountConcurrency := make(map[int64]int, len(accounts))
+	// 冷却中的号照常统计在途数，只是不算进可用容量。
+	held := s.zhipuFairUseHeld(ctx, accounts)
+	var heldAccounts []Account
 	for i := range accounts {
 		acc := &accounts[i]
 		accountIDs = append(accountIDs, acc.ID)
-		concurrencyMax += acc.Concurrency
+		if _, isHeld := held[acc.ID]; isHeld {
+			heldAccounts = append(heldAccounts, *acc)
+		} else {
+			concurrencyMax += acc.Concurrency
+		}
 		accountConcurrency[acc.ID] = acc.Concurrency
 
 		if ms := acc.GetMaxSessions(); ms > 0 {
@@ -465,6 +515,11 @@ func (s *GroupCapacityService) GetGroupCapacityByID(ctx context.Context, groupID
 	concurrencyMap, _ := s.concurrencyService.GetAccountConcurrencyBatch(ctx, accountIDs)
 	scopedCounted, scopedPerAccount := s.scopedUsage(ctx, accountIDs, accountConcurrency)
 	maxByModel := s.modelCapacity(accounts)
+	// 冷却号的分桶容量单独扣掉、桶照样保留：全部冷却时各桶写 0，客户端看到的是「桶满」，
+	// 而不是「网关没有分桶」（后者会让 flash 准入退回 max 车道的推荐值，见 usedByModelWithZeros）。
+	for scope, n := range s.modelCapacity(heldAccounts) {
+		maxByModel[scope] -= n
+	}
 
 	var sessionsMap map[int64]int
 	if sessionsMax > 0 && s.sessionLimitCache != nil {
@@ -499,5 +554,6 @@ func (s *GroupCapacityService) GetGroupCapacityByID(ctx context.Context, groupID
 		RPMMax:                 rpmMax,
 		ConcurrencyUsedByModel: usedByModelWithZeros(byModel.ConcurrencyUsedByModel, maxByModel),
 		ConcurrencyMaxByModel:  maxByModel,
+		FairUseHeldAccounts:    len(held),
 	}, nil
 }
