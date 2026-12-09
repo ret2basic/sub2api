@@ -30,6 +30,12 @@ type GroupCapacitySummary struct {
 	// FairUseHeldAccounts 是正在 1313 冷却的智谱号个数（2026-12-08）。这些号不接新会话，
 	// 单分组汇总的 ConcurrencyMax、ConcurrencyMaxByModel 不算它们的槽位。
 	FairUseHeldAccounts int `json:"fair_use_held_accounts,omitempty"`
+	// FairUseRestrictedAccounts 是处于单路状态的智谱号 ID（2026-12-09，zhipu_envelope.go）。这些号
+	// 只给已绑定的会话跑 1 路、不接新会话，单分组汇总的容量同样不算它们的槽位。
+	FairUseRestrictedAccounts []int64 `json:"fair_use_restricted_accounts,omitempty"`
+	// ZhipuPeak 表示当前是不是智谱的高峰时段（工作日 14:00～18:00 北京时间）。高峰时段智谱号的
+	// 分桶上限和合计上限都按减过的值算。只在分组里有智谱号时给出。
+	ZhipuPeak *bool `json:"zhipu_peak,omitempty"`
 }
 
 // GroupAccountCapacityRow is the lightweight account projection needed for
@@ -119,6 +125,35 @@ func (s *GroupCapacityService) SetZhipuFairUseHoldReader(reader zhipuFairUseHold
 	if s != nil {
 		s.fairUseHolds = reader
 	}
+}
+
+// zhipuRestrictedReader 读智谱号的单路状态，*RateLimitService 实现它。
+type zhipuRestrictedReader interface {
+	zhipuRestrictedState(ctx context.Context, accountID int64) (bool, time.Time)
+}
+
+// zhipuFairUseRestricted 返回处于单路状态、但没在停用的智谱号。
+func (s *GroupCapacityService) zhipuFairUseRestricted(ctx context.Context, accounts []Account, held map[int64]struct{}) map[int64]struct{} {
+	reader, ok := s.fairUseHolds.(zhipuRestrictedReader)
+	if !ok {
+		return nil
+	}
+	var restricted map[int64]struct{}
+	for i := range accounts {
+		if !accounts[i].IsZhipu() {
+			continue
+		}
+		if _, isHeld := held[accounts[i].ID]; isHeld {
+			continue
+		}
+		if yes, _ := reader.zhipuRestrictedState(ctx, accounts[i].ID); yes {
+			if restricted == nil {
+				restricted = map[int64]struct{}{}
+			}
+			restricted[accounts[i].ID] = struct{}{}
+		}
+	}
+	return restricted
 }
 
 // zhipuFairUseHeld 返回正在 1313 冷却的智谱号。读冷却出错的号按没冷却算：容量只是提示，
@@ -227,7 +262,7 @@ func (s *GroupCapacityService) scopedUsage(ctx context.Context, accountIDs []int
 // 每号模型上限之和。zk-saber 2026-11-02 提出：只有占用、没有容量时，工具只能拿全池的
 // recommended 减 glm-5.3 的占用去算 flash 余量，flash 被 glm-5.3 拖住。识别不出平台的模型
 // 不给容量（宁缺勿错）；没有任何适用模型时返回 nil。
-func (s *GroupCapacityService) modelCapacity(accounts []Account) map[string]int {
+func (s *GroupCapacityService) modelCapacity(accounts []Account, zhipuPeak bool) map[string]int {
 	if len(s.modelConcurrency) == 0 || len(accounts) == 0 {
 		return nil
 	}
@@ -236,6 +271,9 @@ func (s *GroupCapacityService) modelCapacity(accounts []Account) map[string]int 
 		platform, ok := DetectModelPlatform(scope)
 		if !ok || limit <= 0 {
 			continue
+		}
+		if zhipuPeak && platform == PlatformZhipu {
+			limit = zhipuPeakSlotCap(limit)
 		}
 		total := 0
 		for i := range accounts {
@@ -484,15 +522,28 @@ func (s *GroupCapacityService) GetGroupCapacityByID(ctx context.Context, groupID
 	var concurrencyMax, sessionsMax, rpmMax int
 
 	accountConcurrency := make(map[int64]int, len(accounts))
-	// 冷却中的号照常统计在途数，只是不算进可用容量。
+	// 停用和单路的号照常统计在途数，只是不算进可用容量（单路的号不接新会话）。
 	held := s.zhipuFairUseHeld(ctx, accounts)
+	restricted := s.zhipuFairUseRestricted(ctx, accounts, held)
+	zhipuPeak := zhipuPeakAt(zhipuClock())
+	zhipuTotal := zhipuAccountTotalCap(s.modelConcurrency, zhipuPeak)
+	hasZhipu := false
 	var heldAccounts []Account
 	for i := range accounts {
 		acc := &accounts[i]
 		accountIDs = append(accountIDs, acc.ID)
-		if _, isHeld := held[acc.ID]; isHeld {
+		if acc.IsZhipu() {
+			hasZhipu = true
+		}
+		_, isHeld := held[acc.ID]
+		_, isRestricted := restricted[acc.ID]
+		switch {
+		case isHeld || isRestricted:
 			heldAccounts = append(heldAccounts, *acc)
-		} else {
+		case acc.IsZhipu() && zhipuTotal > 0 && zhipuTotal < acc.Concurrency:
+			// 智谱号全模型合计的在途上限（zhipu_envelope.go）比账号并发小时按合计算。
+			concurrencyMax += zhipuTotal
+		default:
 			concurrencyMax += acc.Concurrency
 		}
 		accountConcurrency[acc.ID] = acc.Concurrency
@@ -514,10 +565,10 @@ func (s *GroupCapacityService) GetGroupCapacityByID(ctx context.Context, groupID
 	// Batch query runtime data from Redis
 	concurrencyMap, _ := s.concurrencyService.GetAccountConcurrencyBatch(ctx, accountIDs)
 	scopedCounted, scopedPerAccount := s.scopedUsage(ctx, accountIDs, accountConcurrency)
-	maxByModel := s.modelCapacity(accounts)
+	maxByModel := s.modelCapacity(accounts, zhipuPeak)
 	// 冷却号的分桶容量单独扣掉、桶照样保留：全部冷却时各桶写 0，客户端看到的是「桶满」，
 	// 而不是「网关没有分桶」（后者会让 flash 准入退回 max 车道的推荐值，见 usedByModelWithZeros）。
-	for scope, n := range s.modelCapacity(heldAccounts) {
+	for scope, n := range s.modelCapacity(heldAccounts, zhipuPeak) {
 		maxByModel[scope] -= n
 	}
 
@@ -546,14 +597,37 @@ func (s *GroupCapacityService) GetGroupCapacityByID(ctx context.Context, groupID
 	}
 
 	return GroupCapacitySummary{
-		ConcurrencyUsed:        concurrencyUsed,
-		ConcurrencyMax:         concurrencyMax,
-		SessionsUsed:           sessionsUsed,
-		SessionsMax:            sessionsMax,
-		RPMUsed:                rpmUsed,
-		RPMMax:                 rpmMax,
-		ConcurrencyUsedByModel: usedByModelWithZeros(byModel.ConcurrencyUsedByModel, maxByModel),
-		ConcurrencyMaxByModel:  maxByModel,
-		FairUseHeldAccounts:    len(held),
+		ConcurrencyUsed:           concurrencyUsed,
+		ConcurrencyMax:            concurrencyMax,
+		SessionsUsed:              sessionsUsed,
+		SessionsMax:               sessionsMax,
+		RPMUsed:                   rpmUsed,
+		RPMMax:                    rpmMax,
+		ConcurrencyUsedByModel:    usedByModelWithZeros(byModel.ConcurrencyUsedByModel, maxByModel),
+		ConcurrencyMaxByModel:     maxByModel,
+		FairUseHeldAccounts:       len(held),
+		FairUseRestrictedAccounts: sortedAccountIDs(restricted),
+		ZhipuPeak:                 zhipuPeakFlag(hasZhipu, zhipuPeak),
 	}, nil
+}
+
+// sortedAccountIDs 把账号集合转成升序列表；空集合返回 nil。
+func sortedAccountIDs(set map[int64]struct{}) []int64 {
+	if len(set) == 0 {
+		return nil
+	}
+	ids := make([]int64, 0, len(set))
+	for id := range set {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	return ids
+}
+
+// zhipuPeakFlag 只在分组里有智谱号时给出高峰标志。
+func zhipuPeakFlag(hasZhipu, peak bool) *bool {
+	if !hasZhipu {
+		return nil
+	}
+	return &peak
 }

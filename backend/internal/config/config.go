@@ -1060,6 +1060,10 @@ const (
 
 // GatewayConfig API网关相关配置
 type GatewayConfig struct {
+	// ZhipuClientAllowlist 是智谱分组推理请求允许的 User-Agent 前缀（2026-12-09）。智谱订阅条款只允许在
+	// 官方支持的编码工具里使用（Claude Code、ZCode 在清单上），SDK 接入和从自己的应用直接调模型 API 不在
+	// 授权范围内。非空时，智谱分组的 POST 请求 User-Agent 不以其中任一前缀开头就回 403；空列表不检查。
+	ZhipuClientAllowlist []string `mapstructure:"zhipu_client_allowlist"`
 	// MinOutputTokens is the minimum max_output_tokens used when
 	// converting Chat Completions or Anthropic requests to Responses.
 	MinOutputTokens int `mapstructure:"min_output_tokens"`

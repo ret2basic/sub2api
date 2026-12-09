@@ -591,6 +591,12 @@ func NewOpenAIGatewayService(
 		codexSnapshotThrottle: newAccountWriteThrottle(openAICodexSnapshotPersistMinInterval),
 		openaiModelTransient:  newOpenAIAccountModelTransientState(openAIModelTransientDefaultMax),
 	}
+	if concurrencyService != nil {
+		// 智谱号全模型合计的在途上限（2026-12-09，zhipu_envelope.go）。
+		if envelope := newZhipuSlotEnvelope(cfg, rateLimitService); envelope != nil {
+			concurrencyService.SetAccountSlotEnvelope(envelope)
+		}
+	}
 	if rateLimitService != nil {
 		rateLimitService.SetAccountRuntimeBlocker(svc)
 	}

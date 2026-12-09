@@ -226,3 +226,63 @@ func (c *tempUnschedCache) RecordOpenAIAPIKeyHealthFailure(ctx context.Context, 
 	}
 	return count, tripped == 1, nil
 }
+
+// 智谱号单路状态（2026-12-09，见 service/zhipu_envelope.go）：键里存进入单路的 Unix 秒，TTL 是剩余有效期。
+func zhipuRestrictedKey(accountID int64) string {
+	return fmt.Sprintf("zhipu_fair_use:restricted:%d", accountID)
+}
+
+// markZhipuRestricted 进入或延长单路：已有记录时保留原进入时间，有效期取更长的一个。
+// KEYS[1] 单路键；ARGV[1] 进入时间（Unix 秒），ARGV[2] 有效期毫秒。返回 {进入时间, 有效期毫秒}。
+var markZhipuRestricted = redis.NewScript(`
+	local since = redis.call('GET', KEYS[1])
+	local ttl = tonumber(ARGV[2])
+	if since then
+		local current = redis.call('PTTL', KEYS[1])
+		if current > ttl then
+			ttl = current
+		end
+	else
+		since = ARGV[1]
+	end
+	redis.call('SET', KEYS[1], since, 'PX', ttl)
+	return {tonumber(since), ttl}
+`)
+
+func (c *tempUnschedCache) ZhipuRestrictedGet(ctx context.Context, accountID int64) (time.Time, time.Duration, error) {
+	key := zhipuRestrictedKey(accountID)
+	pipe := c.rdb.Pipeline()
+	getCmd := pipe.Get(ctx, key)
+	ttlCmd := pipe.PTTL(ctx, key)
+	if _, err := pipe.Exec(ctx); err != nil && err != redis.Nil {
+		return time.Time{}, 0, err
+	}
+	raw, err := getCmd.Int64()
+	if err == redis.Nil {
+		return time.Time{}, 0, nil
+	}
+	if err != nil {
+		return time.Time{}, 0, err
+	}
+	remaining := ttlCmd.Val()
+	if remaining <= 0 {
+		// 没有过期时间的键（手工写入）按 24 小时算，免得永远单路。
+		remaining = 24 * time.Hour
+	}
+	return time.Unix(raw, 0), remaining, nil
+}
+
+func (c *tempUnschedCache) ZhipuRestrictedMark(ctx context.Context, accountID int64, since time.Time, ttl time.Duration) (time.Time, time.Duration, error) {
+	millis := ttl.Milliseconds()
+	if millis < 1 {
+		millis = 1
+	}
+	res, err := markZhipuRestricted.Run(ctx, c.rdb, []string{zhipuRestrictedKey(accountID)}, since.Unix(), millis).Int64Slice()
+	if err != nil {
+		return time.Time{}, 0, err
+	}
+	if len(res) < 2 {
+		return time.Time{}, 0, fmt.Errorf("zhipu restricted mark: unexpected reply %v", res)
+	}
+	return time.Unix(res[0], 0), time.Duration(res[1]) * time.Millisecond, nil
+}

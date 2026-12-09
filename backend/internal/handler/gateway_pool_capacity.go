@@ -46,8 +46,13 @@ type poolCapacityResponse struct {
 	RecommendedMaxConcurrencyByModel map[string]int `json:"recommended_max_concurrency_by_model,omitempty"`
 	// FairUseHeldAccounts 是正在 1313 冷却、不接新会话的智谱号个数，它们的槽位已从
 	// available_slots 和各分桶容量里扣掉（2026-12-08）。
-	FairUseHeldAccounts int                       `json:"fair_use_held_accounts,omitempty"`
-	Quota               *service.PoolQuotaSummary `json:"quota"`
+	FairUseHeldAccounts int `json:"fair_use_held_accounts,omitempty"`
+	// FairUseRestrictedAccounts 是处于单路状态（1313 后全模型合计 1 路、不接新会话）的智谱号 ID，
+	// 它们的槽位同样已从上面的容量里扣掉（2026-12-09）。
+	FairUseRestrictedAccounts []int64 `json:"fair_use_restricted_accounts,omitempty"`
+	// ZhipuPeak 表示当前是不是智谱高峰时段（工作日 14:00～18:00 北京时间），只对智谱分组给出。
+	ZhipuPeak *bool                     `json:"zhipu_peak,omitempty"`
+	Quota     *service.PoolQuotaSummary `json:"quota"`
 }
 
 // buildPoolCapacityRecommended 从可调度槽位数推导推荐总并发：
@@ -113,6 +118,8 @@ func (h *GatewayHandler) PoolCapacity(c *gin.Context) {
 		AvailableSlotsByModel:            summary.ConcurrencyMaxByModel,
 		RecommendedMaxConcurrencyByModel: recommendationsByModel(summary.ConcurrencyMaxByModel),
 		FairUseHeldAccounts:              summary.FairUseHeldAccounts,
+		FairUseRestrictedAccounts:        summary.FairUseRestrictedAccounts,
+		ZhipuPeak:                        summary.ZhipuPeak,
 		Quota:                            quota,
 	})
 }

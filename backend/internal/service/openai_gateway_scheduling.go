@@ -1721,6 +1721,10 @@ func openAIModelSlotLimit(cfg config.GatewaySchedulingConfig, account *Account, 
 		return 0, ""
 	}
 	if slotCap, scope, ok := ModelSlotScope(cfg.ModelConcurrency, requestedModel); ok {
+		// 智谱高峰时段（工作日 14:00～18:00 北京时间）每个模型分桶减 1，最少 1（zhipu_envelope.go）。
+		if account.IsZhipu() && isZhipuModelScope(scope) && zhipuPeakAt(zhipuClock()) {
+			slotCap = zhipuPeakSlotCap(slotCap)
+		}
 		return slotCap, scope
 	}
 	return account.Concurrency, ""

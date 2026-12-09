@@ -106,6 +106,54 @@ var (
 		return {0, now}
 	`)
 
+	// acquireEnvelopeScript 在分桶占槽时同时检查同一账号若干分桶加起来的在途数（2026-12-09，
+	// 智谱号全模型合计上限）。
+	// KEYS[1] = 目标分桶键，KEYS[2] = 账号 Live 槽位键，KEYS[3..] = 一起计数的兄弟分桶键
+	// ARGV[1] = 目标分桶上限，ARGV[2] = 合计上限，ARGV[3] = TTL（秒），ARGV[4] = requestID
+	// 返回 {是否成功, Redis 当前秒}。
+	acquireEnvelopeScript = redis.NewScript(`
+		redis.replicate_commands()
+		local target = KEYS[1]
+		local liveKey = KEYS[2]
+		local scopeCap = tonumber(ARGV[1])
+		local totalCap = tonumber(ARGV[2])
+		local ttl = tonumber(ARGV[3])
+		local requestID = ARGV[4]
+
+		local timeResult = redis.call('TIME')
+		local now = tonumber(timeResult[1])
+		local expireBefore = now - ttl
+
+		redis.call('ZREMRANGEBYSCORE', liveKey, '-inf', now - 60)
+		for i = 1, #KEYS do
+			if i ~= 2 then
+				redis.call('ZREMRANGEBYSCORE', KEYS[i], '-inf', expireBefore)
+			end
+		end
+
+		if redis.call('ZSCORE', target, requestID) ~= false then
+			redis.call('ZADD', target, now, requestID)
+			redis.call('EXPIRE', target, ttl)
+			return {1, now}
+		end
+
+		local live = redis.call('ZCARD', liveKey)
+		local scoped = redis.call('ZCARD', target) + live
+		local total = live
+		for i = 1, #KEYS do
+			if i ~= 2 then
+				total = total + redis.call('ZCARD', KEYS[i])
+			end
+		end
+		if scoped < scopeCap and total < totalCap then
+			redis.call('ZADD', target, now, requestID)
+			redis.call('EXPIRE', target, ttl)
+			return {1, now}
+		end
+
+		return {0, now}
+	`)
+
 	// getCountScript 统计有序集合中的槽位数量并清理过期条目
 	// 使用 Redis TIME 命令获取服务器时间
 	// KEYS[1] = 普通槽位键，KEYS[2] = 对应 Live 槽位键
@@ -672,6 +720,30 @@ func (c *concurrencyCache) AcquireAccountSlotScoped(ctx context.Context, account
 	key := accountSlotKeyScoped(accountID, scope)
 	result, _, err := runScriptInt64Pair(ctx, c.rdb, acquireScript,
 		[]string{key, liveAccountSlotKey(accountID)}, maxConcurrency, c.slotTTLSeconds, requestID)
+	if err != nil {
+		return false, err
+	}
+	return result == 1, nil
+}
+
+// AcquireAccountSlotEnvelope 在分桶 scope 占槽，同时要求这个账号 scope 和 siblings 各分桶（空串是账号级桶）
+// 加上 Live 槽位的在途数小于 totalCap。scope 为空时退回 AcquireAccountSlot。
+func (c *concurrencyCache) AcquireAccountSlotEnvelope(ctx context.Context, accountID int64, scope string, scopeCap int, siblings []string, totalCap int, requestID string) (bool, error) {
+	if scope == "" {
+		return c.AcquireAccountSlot(ctx, accountID, scopeCap, requestID)
+	}
+	target := accountSlotKeyScoped(accountID, scope)
+	keys := []string{target, liveAccountSlotKey(accountID)}
+	seen := map[string]struct{}{target: {}}
+	for _, sibling := range siblings {
+		key := accountSlotKeyScoped(accountID, sibling)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		keys = append(keys, key)
+	}
+	result, _, err := runScriptInt64Pair(ctx, c.rdb, acquireEnvelopeScript, keys, scopeCap, totalCap, c.slotTTLSeconds, requestID)
 	if err != nil {
 		return false, err
 	}

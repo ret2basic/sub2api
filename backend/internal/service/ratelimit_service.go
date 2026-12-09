@@ -20,9 +20,11 @@ import (
 
 // RateLimitService 处理限流和过载状态管理
 type RateLimitService struct {
-	zhipuFairUseMu        sync.Mutex
-	zhipuFairUseUntil     map[int64]time.Time
-	zhipuFairUseStrikes   map[int64][]time.Time
+	zhipuFairUseMu      sync.Mutex
+	zhipuFairUseUntil   map[int64]time.Time
+	zhipuFairUseStrikes map[int64][]time.Time
+	// zhipuRestricted 是单路状态的本地缓存（zhipu_envelope.go），同样由 zhipuFairUseMu 保护。
+	zhipuRestricted       map[int64]zhipuRestrictedEntry
 	accountRepo           AccountRepository
 	usageRepo             UsageLogRepository
 	cfg                   *config.Config

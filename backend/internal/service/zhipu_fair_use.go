@@ -12,9 +12,11 @@ import (
 )
 
 const (
-	ZhipuFairUseReason  GatewayFailureReason = "zhipu_fair_use"
-	zhipuFairUseDefault                      = 5 * time.Minute
-	zhipuFairUseMessage                      = "Zhipu fair-use rate limit (1313). Retry after the indicated interval."
+	ZhipuFairUseReason GatewayFailureReason = "zhipu_fair_use"
+	// zhipuFairUseDefault 是上游没给 Retry-After、号也没停用时，1313 回给客户端的等待时间。
+	// 2026-12-09 起第一次 1313 只让号进入单路，不停用，客户端过 30 秒重试、在网关里排队等这 1 路。
+	zhipuFairUseDefault = zhipuRestrictedRetryAfter
+	zhipuFairUseMessage = "Zhipu fair-use rate limit (1313). Retry after the indicated interval."
 )
 
 // 1313 冷却阶梯（2026-12-09，fuhrer 分支）。
@@ -28,6 +30,9 @@ const (
 // 现在按这个号 7 天内第几次被判（一次判定算一次，冷却期间陆续回来的 1313 不算新的一次）
 // 冷却 1 小时、6 小时、24 小时，之后每次 24 小时；7 天内没再回 1313 就从头算。上游给了
 // Retry-After 而且更长，就按上游的。偶发一次 1313 只损失 1 小时，真被限的号一天只试一次。
+//
+// 2026-12-09 复核后改为两段（zhipu_envelope.go）：1313 是把这个号的并发砍到约 1 路，不是整号不可用。
+// 第一次 1313 只让号进入单路；单路时又回 1313，才按这个阶梯停用。
 var zhipuFairUseLadder = []time.Duration{time.Hour, 6 * time.Hour, 24 * time.Hour}
 
 // zhipuFairUseStrikeWindow 是阶梯计数的有效期：从最后一次被判算起，7 天没再被判就清零。
@@ -116,12 +121,47 @@ func (s *RateLimitService) zhipuFairUseRemaining(ctx context.Context, accountID 
 	return s.zhipuFairUseCooldown(ctx, accountID, 0)
 }
 
+// holdZhipuFairUse 处理一次上游 1313（2026-12-09 改为两段，见 zhipu_envelope.go）：
+//   - 号在停用中（陆续回来的 1313）：只按上游下限延长，不加计数；单路有效期顺延到停用结束后 24 小时。
+//   - 号在单路，而且进入单路已超过 zhipuRestrictedGrace：单路时也被拒，按阶梯停用（1 小时、6 小时、24 小时），
+//     停用结束后回到单路，再观察 24 小时。
+//   - 号在单路、刚进入不久：之前派出去的请求陆续回来的 1313，只刷新单路有效期。
+//   - 号正常：进入单路，不停用。上游给了 Retry-After 就按它停一会儿，不算阶梯次数。
 func (s *RateLimitService) holdZhipuFairUse(ctx context.Context, account *Account, headers http.Header) {
-	wait, strikes, err := s.zhipuFairUseStrike(ctx, account.ID, zhipuFairUseUpstreamFloor(headers, time.Now()))
-	if err != nil {
-		slog.Warn("zhipu_fair_use_persist_failed", "account_id", account.ID, "error", err)
+	now := zhipuClock()
+	floor := zhipuFairUseUpstreamFloor(headers, now)
+	held, _ := s.zhipuFairUseRemaining(ctx, account.ID)
+	restricted, since := s.zhipuRestrictedState(ctx, account.ID)
+	switch {
+	case held > 0:
+		wait, _, err := s.zhipuFairUseStrike(ctx, account.ID, floor)
+		if err != nil {
+			slog.Warn("zhipu_fair_use_persist_failed", "account_id", account.ID, "error", err)
+		}
+		s.markZhipuRestricted(ctx, account.ID, wait+zhipuRestrictedTTL)
+		slog.Warn("zhipu_fair_use_backoff", "account_id", account.ID, "retry_after", wait.Round(time.Second), "strikes_7d", 0)
+	case restricted && now.Sub(since) >= zhipuRestrictedGrace:
+		wait, strikes, err := s.zhipuFairUseStrike(ctx, account.ID, floor)
+		if err != nil {
+			slog.Warn("zhipu_fair_use_persist_failed", "account_id", account.ID, "error", err)
+		}
+		s.markZhipuRestricted(ctx, account.ID, wait+zhipuRestrictedTTL)
+		slog.Warn("zhipu_fair_use_backoff", "account_id", account.ID, "retry_after", wait.Round(time.Second), "strikes_7d", strikes,
+			"restricted_since", since.UTC().Format(time.RFC3339))
+	default:
+		entered := s.markZhipuRestricted(ctx, account.ID, zhipuRestrictedTTL)
+		if floor > 0 {
+			if _, err := s.zhipuFairUseCooldown(ctx, account.ID, floor); err != nil {
+				slog.Warn("zhipu_fair_use_persist_failed", "account_id", account.ID, "error", err)
+			}
+		}
+		event := "zhipu_fair_use_restricted"
+		if restricted {
+			event = "zhipu_fair_use_restricted_grace"
+		}
+		slog.Warn(event, "account_id", account.ID, "restricted_since", entered.UTC().Format(time.RFC3339),
+			"upstream_retry_after", floor.Round(time.Second))
 	}
-	slog.Warn("zhipu_fair_use_backoff", "account_id", account.ID, "retry_after", wait.Round(time.Second), "strikes_7d", strikes)
 }
 
 // zhipuFairUseStrike 记一次 1313 判定。号已经在冷却时（同一次判定陆续回来的 1313）不加计数，
