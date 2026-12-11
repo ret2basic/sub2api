@@ -128,6 +128,7 @@ func (s *RateLimitService) zhipuFairUseRemaining(ctx context.Context, accountID 
 //   - 号在单路、刚进入不久：之前派出去的请求陆续回来的 1313，只刷新单路有效期。
 //   - 号正常：进入单路，不停用。上游给了 Retry-After 就按它停一会儿，不算阶梯次数。
 func (s *RateLimitService) holdZhipuFairUse(ctx context.Context, account *Account, headers http.Header) {
+	s.observeZhipuFairUse1313(ctx, account)
 	now := zhipuClock()
 	floor := zhipuFairUseUpstreamFloor(headers, now)
 	held, _ := s.zhipuFairUseRemaining(ctx, account.ID)
@@ -204,10 +205,16 @@ func (s *RateLimitService) zhipuFairUseStrike(ctx context.Context, id int64, flo
 
 	store, ok := s.tempUnschedCache.(zhipuFairUseStrikeStore)
 	if !ok {
+		if strikes > 0 {
+			s.cacheZhipuFairUseStrikes(id, strikes)
+		}
 		return hold, strikes, nil
 	}
 	shared, sharedStrikes, err := store.ZhipuFairUseStrike(ctx, id, floor, zhipuFairUseLadder, zhipuFairUseStrikeWindow)
 	if err != nil {
+		if strikes > 0 {
+			s.cacheZhipuFairUseStrikes(id, strikes)
+		}
 		return hold, strikes, err
 	}
 	if shared > hold {
@@ -219,6 +226,9 @@ func (s *RateLimitService) zhipuFairUseStrike(ctx context.Context, id int64, flo
 		s.zhipuFairUseMu.Unlock()
 	}
 	// Redis 可用时以它的计数为准：本地表在网关重启后是空的，会把仍在冷却的号当成新的一次判定。
+	if sharedStrikes > 0 {
+		s.cacheZhipuFairUseStrikes(id, sharedStrikes)
+	}
 	return hold, sharedStrikes, nil
 }
 

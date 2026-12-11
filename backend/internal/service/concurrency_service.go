@@ -78,6 +78,16 @@ type EnvelopeAccountConcurrencyCache interface {
 	AcquireAccountSlotEnvelope(ctx context.Context, accountID int64, scope string, scopeCap int, siblings []string, totalCap int, requestID string) (bool, error)
 }
 
+// EnvelopeAccountConcurrencyObserverCache 是 EnvelopeAccountConcurrencyCache 的扩展，额外返回
+// 账号当前全模型合计在途数，供自适应包络控制器判断是否触顶满载（2026-12-11）。
+type EnvelopeAccountConcurrencyObserverCache interface {
+	EnvelopeAccountConcurrencyCache
+	AcquireAccountSlotEnvelopeObserved(ctx context.Context, accountID int64, scope string, scopeCap int, siblings []string, totalCap int, requestID string) (bool, int, error)
+}
+
+// AccountSlotEnvelopeObserver 在带合计上限的占槽完成后回调（无论成功或拒占）。
+type AccountSlotEnvelopeObserver func(accountID int64, scope string, acquired bool, totalInFlight int, totalCap int)
+
 // ScopedAccountConcurrencyReader 是分桶槽位的只读扩展，供分组容量汇总使用。
 // 未实现它的 cache 视为没有分桶占用，容量汇总保持原行为。
 type ScopedAccountConcurrencyReader interface {
@@ -255,6 +265,8 @@ type ConcurrencyService struct {
 	cache ConcurrencyCache
 	// slotEnvelope 给出分桶占槽时的合计上限（nil 表示没有）；启动时设置一次，见 SetAccountSlotEnvelope。
 	slotEnvelope atomic.Pointer[AccountSlotEnvelope]
+	// slotEnvelopeObserver 在带合计上限的分桶占槽完成后回调，供智谱自适应包络感知满载（2026-12-11）。
+	slotEnvelopeObserver atomic.Pointer[AccountSlotEnvelopeObserver]
 
 	accountLoadCacheTTL atomic.Int64
 	accountLoadCacheMu  sync.RWMutex
@@ -424,7 +436,18 @@ func (s *ConcurrencyService) AcquireAccountSlotScoped(ctx context.Context, accou
 	var acquired bool
 	var err error
 	if siblings, totalCap, ok := s.accountSlotEnvelope(ctx, accountID, scope); ok {
-		acquired, err = s.cache.(EnvelopeAccountConcurrencyCache).AcquireAccountSlotEnvelope(ctx, accountID, scope, maxConcurrency, siblings, totalCap, requestID)
+		if observed, hasObs := s.cache.(EnvelopeAccountConcurrencyObserverCache); hasObs {
+			var totalInFlight int
+			acquired, totalInFlight, err = observed.AcquireAccountSlotEnvelopeObserved(ctx, accountID, scope, maxConcurrency, siblings, totalCap, requestID)
+			if err == nil {
+				s.notifyAccountSlotEnvelope(accountID, scope, acquired, totalInFlight, totalCap)
+			}
+		} else {
+			acquired, err = s.cache.(EnvelopeAccountConcurrencyCache).AcquireAccountSlotEnvelope(ctx, accountID, scope, maxConcurrency, siblings, totalCap, requestID)
+			if err == nil && !acquired {
+				s.notifyAccountSlotEnvelope(accountID, scope, false, totalCap, totalCap)
+			}
+		}
 	} else {
 		acquired, err = scoped.AcquireAccountSlotScoped(ctx, accountID, scope, maxConcurrency, requestID)
 	}
@@ -920,6 +943,26 @@ func (s *ConcurrencyService) SetAccountSlotEnvelope(envelope AccountSlotEnvelope
 		return
 	}
 	s.slotEnvelope.Store(&envelope)
+}
+
+// SetAccountSlotEnvelopeObserver 设置带合计上限占槽后的观察回调（nil 表示取消）。
+func (s *ConcurrencyService) SetAccountSlotEnvelopeObserver(observer AccountSlotEnvelopeObserver) {
+	if s == nil {
+		return
+	}
+	if observer == nil {
+		s.slotEnvelopeObserver.Store(nil)
+		return
+	}
+	s.slotEnvelopeObserver.Store(&observer)
+}
+
+func (s *ConcurrencyService) notifyAccountSlotEnvelope(accountID int64, scope string, acquired bool, totalInFlight int, totalCap int) {
+	obs := s.slotEnvelopeObserver.Load()
+	if obs == nil || *obs == nil {
+		return
+	}
+	(*obs)(accountID, scope, acquired, totalInFlight, totalCap)
 }
 
 // accountSlotEnvelope 返回这次占槽要一起计数的兄弟分桶和合计上限；cache 不支持合计检查时 ok=false。

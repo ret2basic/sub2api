@@ -90,3 +90,51 @@ gateway:
 	require.NotNil(t, cfg.Gateway.Scheduling.ModelConcurrencyCounted)
 	require.Equal(t, []string{"glm-5.4"}, *cfg.Gateway.Scheduling.ModelConcurrencyCounted)
 }
+
+func TestLoadZhipuEnvelopeConfig(t *testing.T) {
+	resetViperWithJWTSecret(t)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	require.NoError(t, os.WriteFile(path, []byte(`
+gateway:
+  scheduling:
+    model_concurrency:
+      glm-5.4: 2
+      glm-5.3-flash: 5
+    model_concurrency_counted: [glm-5.4]
+    zhipu_envelope:
+      total_initial: 4
+      total_min: 2
+      total_max: 5
+      peak_total_initial: 2
+      peak_total_min: 2
+      peak_total_max: 3
+      recovery_cap: 2
+      brake_cooldown_minutes: 30
+      brake_debounce_seconds: 30
+      overload_freeze_minutes: 15
+      probe_window_minutes: 60
+      probe_min_successes: 200
+`), 0o600))
+	t.Setenv("CONFIG_FILE", path)
+
+	for i := 0; i < 10; i++ {
+		cfg, err := Load()
+		require.NoErrorf(t, err, "第 %d 次加载失败", i+1)
+		require.Equal(t, map[string]int{"glm-5.4": 2, "glm-5.3-flash": 5}, cfg.Gateway.Scheduling.ModelConcurrency)
+		require.Equal(t, ZhipuEnvelopeConfig{
+			TotalInitial:          4,
+			TotalMin:              2,
+			TotalMax:              5,
+			PeakTotalInitial:      2,
+			PeakTotalMin:          2,
+			PeakTotalMax:          3,
+			RecoveryCap:           2,
+			BrakeCooldownMinutes:  30,
+			BrakeDebounceSeconds:  30,
+			OverloadFreezeMinutes: 15,
+			ProbeWindowMinutes:    60,
+			ProbeMinSuccesses:     200,
+		}, cfg.Gateway.Scheduling.ZhipuEnvelope)
+	}
+}

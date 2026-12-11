@@ -72,6 +72,13 @@ type GroupCapacityService struct {
 	countedScopes map[string]struct{}
 	// fairUseHolds 读智谱号剩余的 1313 冷却（*RateLimitService）；nil 时不扣。
 	fairUseHolds zhipuFairUseHoldReader
+	// zhipuEnvelopeCfg 是智谱自适应总包络配置（2026-12-11，zhipu_adaptive.go）。
+	zhipuEnvelopeCfg config.ZhipuEnvelopeConfig
+}
+
+// zhipuEffectiveCapReader 读智谱号此刻生效的自适应全模型合计上限，*RateLimitService 实现它。
+type zhipuEffectiveCapReader interface {
+	zhipuEffectiveTotalCap(ctx context.Context, accountID int64, modelConcurrency map[string]int, override config.ZhipuEnvelopeConfig) int
 }
 
 // zhipuFairUseHoldReader 只读智谱号剩余的 1313 冷却，*RateLimitService 实现它。
@@ -112,6 +119,7 @@ func ProvideGroupCapacityService(
 	if cfg != nil {
 		s.SetModelConcurrency(cfg.Gateway.Scheduling.ModelConcurrency)
 		s.SetCountedModelScopes(cfg.Gateway.Scheduling.ModelConcurrencyCounted)
+		s.SetZhipuEnvelopeConfig(cfg.Gateway.Scheduling.ZhipuEnvelope)
 	}
 	if rateLimitService != nil {
 		s.SetZhipuFairUseHoldReader(rateLimitService)
@@ -208,6 +216,36 @@ func (s *GroupCapacityService) SetCountedModelScopes(models *[]string) {
 		}
 	}
 	s.countedScopes = set
+}
+
+// SetZhipuEnvelopeConfig 设置智谱号自适应总包络配置（2026-12-11）。
+func (s *GroupCapacityService) SetZhipuEnvelopeConfig(cfg config.ZhipuEnvelopeConfig) {
+	if s == nil {
+		return
+	}
+	s.zhipuEnvelopeCfg = cfg
+}
+
+// zhipuEffectiveAccountCap 计算单个非停用/非单路智谱号此刻计入容量的总上限。
+func (s *GroupCapacityService) zhipuEffectiveAccountCap(ctx context.Context, acc *Account, zhipuPeak bool) int {
+	resolved := resolveZhipuEnvelopeConfig(s.zhipuEnvelopeCfg)
+	if !resolved.enabled {
+		zhipuTotal := zhipuAccountTotalCap(s.modelConcurrency, zhipuPeak)
+		if zhipuTotal > 0 && zhipuTotal < acc.Concurrency {
+			return zhipuTotal
+		}
+		return acc.Concurrency
+	}
+	var capVal int
+	if reader, ok := s.fairUseHolds.(zhipuEffectiveCapReader); ok {
+		capVal = reader.zhipuEffectiveTotalCap(ctx, acc.ID, s.modelConcurrency, s.zhipuEnvelopeCfg)
+	} else {
+		_, _, capVal, _ = resolved.bounds(zhipuPeak)
+	}
+	if acc.Concurrency > 0 && capVal > acc.Concurrency {
+		capVal = acc.Concurrency
+	}
+	return capVal
 }
 
 // countsTowardPoolUsed 判断一个分桶的在途数是否计入 ConcurrencyUsed。
@@ -526,9 +564,10 @@ func (s *GroupCapacityService) GetGroupCapacityByID(ctx context.Context, groupID
 	held := s.zhipuFairUseHeld(ctx, accounts)
 	restricted := s.zhipuFairUseRestricted(ctx, accounts, held)
 	zhipuPeak := zhipuPeakAt(zhipuClock())
-	zhipuTotal := zhipuAccountTotalCap(s.modelConcurrency, zhipuPeak)
+	zhipuAdaptive := resolveZhipuEnvelopeConfig(s.zhipuEnvelopeCfg).enabled
 	hasZhipu := false
 	var heldAccounts []Account
+	zhipuEffectiveCaps := make(map[int64]int)
 	for i := range accounts {
 		acc := &accounts[i]
 		accountIDs = append(accountIDs, acc.ID)
@@ -540,9 +579,10 @@ func (s *GroupCapacityService) GetGroupCapacityByID(ctx context.Context, groupID
 		switch {
 		case isHeld || isRestricted:
 			heldAccounts = append(heldAccounts, *acc)
-		case acc.IsZhipu() && zhipuTotal > 0 && zhipuTotal < acc.Concurrency:
-			// 智谱号全模型合计的在途上限（zhipu_envelope.go）比账号并发小时按合计算。
-			concurrencyMax += zhipuTotal
+		case acc.IsZhipu():
+			effCap := s.zhipuEffectiveAccountCap(ctx, acc, zhipuPeak)
+			zhipuEffectiveCaps[acc.ID] = effCap
+			concurrencyMax += effCap
 		default:
 			concurrencyMax += acc.Concurrency
 		}
@@ -563,13 +603,66 @@ func (s *GroupCapacityService) GetGroupCapacityByID(ctx context.Context, groupID
 	}
 
 	// Batch query runtime data from Redis
-	concurrencyMap, _ := s.concurrencyService.GetAccountConcurrencyBatch(ctx, accountIDs)
+	concurrencyMap := map[int64]int{}
+	if s.concurrencyService != nil {
+		concurrencyMap, _ = s.concurrencyService.GetAccountConcurrencyBatch(ctx, accountIDs)
+	}
 	scopedCounted, scopedPerAccount := s.scopedUsage(ctx, accountIDs, accountConcurrency)
 	maxByModel := s.modelCapacity(accounts, zhipuPeak)
 	// 冷却号的分桶容量单独扣掉、桶照样保留：全部冷却时各桶写 0，客户端看到的是「桶满」，
 	// 而不是「网关没有分桶」（后者会让 flash 准入退回 max 车道的推荐值，见 usedByModelWithZeros）。
 	for scope, n := range s.modelCapacity(heldAccounts, zhipuPeak) {
 		maxByModel[scope] -= n
+	}
+	if zhipuAdaptive && hasZhipu {
+		// 自适应总包络启用时：智谱各模型分桶按每个健康号的动态总上限 C(account) 计算；
+		// 主车道（counted，如 glm-5.4）按 min(分桶上限, C) 给稳定容量；
+		// 弹性借位车道（非 counted，如 glm-5.3-flash）按各号剩余总包络 min(分桶上限, max(0, C - 其他模型在途)) 汇总，
+		// 保证 available_slots_by_model[flash] 始终 <= available_slots 且闲时吃满全号。
+		for scope, limit := range s.modelConcurrency {
+			platform, ok := DetectModelPlatform(scope)
+			if !ok || limit <= 0 || platform != PlatformZhipu {
+				continue
+			}
+			bucketCap := limit
+			if zhipuPeak {
+				bucketCap = zhipuPeakSlotCap(bucketCap)
+			}
+			total := 0
+			for i := range accounts {
+				acc := &accounts[i]
+				if !acc.IsZhipu() {
+					continue
+				}
+				effCap, active := zhipuEffectiveCaps[acc.ID]
+				if !active || effCap <= 0 {
+					continue
+				}
+				var contrib int
+				if s.countsTowardPoolUsed(scope, acc.Concurrency) {
+					contrib = min(bucketCap, effCap)
+				} else {
+					usedTotal := concurrencyMap[acc.ID]
+					for _, n := range scopedPerAccount[acc.ID] {
+						usedTotal += n
+					}
+					otherUsed := usedTotal - scopedPerAccount[acc.ID][scope]
+					if otherUsed < 0 {
+						otherUsed = 0
+					}
+					remaining := effCap - otherUsed
+					if remaining < 0 {
+						remaining = 0
+					}
+					contrib = min(bucketCap, remaining)
+				}
+				total += contrib
+			}
+			if maxByModel == nil {
+				maxByModel = map[string]int{}
+			}
+			maxByModel[scope] = total
+		}
 	}
 
 	var sessionsMap map[int64]int

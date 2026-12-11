@@ -1600,6 +1600,30 @@ type TLSProfileConfig struct {
 }
 
 // GatewaySchedulingConfig accounts scheduling configuration.
+// ZhipuEnvelopeConfig 配置智谱订阅号的全模型合计在途上限与有界 AIMD 自适应调速（2026-12-11）。
+// 键名均不含点号，可由 viper 正常解码。
+type ZhipuEnvelopeConfig struct {
+	// 非高峰每号全模型合计上限：初始、下限、硬顶。
+	TotalInitial int `mapstructure:"total_initial" yaml:"total_initial"`
+	TotalMin     int `mapstructure:"total_min" yaml:"total_min"`
+	TotalMax     int `mapstructure:"total_max" yaml:"total_max"`
+
+	// 高峰时段（工作日 14:00～18:00 北京时间）每号全模型合计上限：初始、下限、硬顶。
+	PeakTotalInitial int `mapstructure:"peak_total_initial" yaml:"peak_total_initial"`
+	PeakTotalMin     int `mapstructure:"peak_total_min" yaml:"peak_total_min"`
+	PeakTotalMax     int `mapstructure:"peak_total_max" yaml:"peak_total_max"`
+
+	// 7 天内有 1313 停用记录的恢复号（已退出单路）的硬顶，默认 2。
+	RecoveryCap int `mapstructure:"recovery_cap" yaml:"recovery_cap"`
+
+	// AIMD 调速参数（<=0 时使用安全默认值）。
+	BrakeCooldownMinutes  int `mapstructure:"brake_cooldown_minutes" yaml:"brake_cooldown_minutes"`
+	BrakeDebounceSeconds  int `mapstructure:"brake_debounce_seconds" yaml:"brake_debounce_seconds"`
+	OverloadFreezeMinutes int `mapstructure:"overload_freeze_minutes" yaml:"overload_freeze_minutes"`
+	ProbeWindowMinutes    int `mapstructure:"probe_window_minutes" yaml:"probe_window_minutes"`
+	ProbeMinSuccesses     int `mapstructure:"probe_min_successes" yaml:"probe_min_successes"`
+}
+
 type GatewaySchedulingConfig struct {
 	// 粘性会话排队配置
 	StickySessionMaxWaiting  int           `mapstructure:"sticky_session_max_waiting"`
@@ -1630,6 +1654,12 @@ type GatewaySchedulingConfig struct {
 	// 会被算进 max 车道（glm-5.4 不在分桶里，走账号级桶），所以配置写成空列表 []。
 	// 与 ModelConcurrency 一样由 applyModelConcurrencyFromRawConfig 读原文。
 	ModelConcurrencyCounted *[]string `mapstructure:"-" yaml:"-" json:"-"`
+
+	// ZhipuEnvelope 配置智谱订阅号的全模型合计在途上限与有界 AIMD 自适应调速（2026-12-11，fuhrer 分支）。
+	// 将总包络与单模型分桶解耦：Flash 可在不突破单号总上限的前提下借用闲置槽位；
+	// 1302 立即刹车降档，满载且持续零限流后在硬顶内自动试探升档。
+	// TotalInitial 与 TotalMax 均为 0 时关闭自适应，保持旧行为（合计 = 各智谱分桶上限之和）。
+	ZhipuEnvelope ZhipuEnvelopeConfig `mapstructure:"zhipu_envelope" yaml:"zhipu_envelope"`
 
 	// PreferSoonestReset 开启后，负载感知选择会优先选用「会话窗口最早重置」的账号
 	// （use-it-or-lose-it：先用尽即将重置的账号，保留重置时间还很久的账号）。

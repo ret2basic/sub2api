@@ -101,13 +101,17 @@ func zhipuAccountTotalCap(modelConcurrency map[string]int, peak bool) int {
 // ok=false 表示这个分桶不受合计上限约束。
 type AccountSlotEnvelope func(ctx context.Context, accountID int64, scope string) (siblings []string, totalCap int, ok bool)
 
-// newZhipuSlotEnvelope 为智谱模型分桶生成合计上限：正常时是各智谱分桶上限之和（高峰按减过的算），
-// 单路时是 1。兄弟分桶包括账号级桶（不在 model_concurrency 里的模型落在那里）。
+// newZhipuSlotEnvelope 为智谱模型分桶生成合计上限：
+//   - 配置了 gateway.scheduling.zhipu_envelope 时按账号自适应包络计算（单路 1、7 天有 1313 记录封顶 recovery_cap、
+//     其余按非高峰/高峰动态上限 C(account)）；
+//   - 未配置时保持旧规则（各智谱分桶上限之和，高峰每桶减 1；单路 1）。
+// 兄弟分桶包括账号级桶（不在 model_concurrency 里的模型落在那里）。
 func newZhipuSlotEnvelope(cfg *config.Config, rateLimit *RateLimitService) AccountSlotEnvelope {
 	if cfg == nil {
 		return nil
 	}
 	modelConcurrency := cfg.Gateway.Scheduling.ModelConcurrency
+	envelopeCfg := cfg.Gateway.Scheduling.ZhipuEnvelope
 	scopes := zhipuModelScopes(modelConcurrency)
 	if len(scopes) == 0 {
 		return nil
@@ -126,14 +130,17 @@ func newZhipuSlotEnvelope(cfg *config.Config, rateLimit *RateLimitService) Accou
 		if !found {
 			return nil, 0, false
 		}
-		total := zhipuAccountTotalCap(modelConcurrency, zhipuPeakAt(zhipuClock()))
-		if rateLimit != nil {
-			if restricted, _ := rateLimit.zhipuRestrictedState(ctx, accountID); restricted {
-				total = 1
-			}
-		}
+		total := rateLimit.zhipuEffectiveTotalCap(ctx, accountID, modelConcurrency, envelopeCfg)
 		return siblings, total, true
 	}
+}
+
+// newZhipuSlotEnvelopeObserver 返回带合计上限占槽的观察回调，供自适应控制器识别账号是否触顶满载。
+func newZhipuSlotEnvelopeObserver(cfg *config.Config, rateLimit *RateLimitService) AccountSlotEnvelopeObserver {
+	if cfg == nil || rateLimit == nil || !resolveZhipuEnvelopeConfig(cfg.Gateway.Scheduling.ZhipuEnvelope).enabled {
+		return nil
+	}
+	return rateLimit.observeZhipuEnvelopeAcquire
 }
 
 // zhipuRestrictedEntry 是本地缓存的单路状态。

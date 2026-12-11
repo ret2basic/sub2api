@@ -286,3 +286,38 @@ func (c *tempUnschedCache) ZhipuRestrictedMark(ctx context.Context, accountID in
 	}
 	return time.Unix(res[0], 0), time.Duration(res[1]) * time.Millisecond, nil
 }
+
+// ZhipuFairUseStrikes 读取智谱号 7 天内的 1313 停用计数（键不存在时返回 0）。
+func (c *tempUnschedCache) ZhipuFairUseStrikes(ctx context.Context, accountID int64) (int64, error) {
+	val, err := c.rdb.Get(ctx, fmt.Sprintf("zhipu_fair_use:strikes:%d", accountID)).Int64()
+	if err == redis.Nil {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	return val, nil
+}
+
+// zhipuEnvelopeCapKey 保存智谱号自适应包络状态（JSON，TTL 24h，见 service/zhipu_adaptive.go）。
+func zhipuEnvelopeCapKey(accountID int64) string {
+	return fmt.Sprintf("zhipu_envelope:cap:%d", accountID)
+}
+
+func (c *tempUnschedCache) ZhipuEnvelopeStateGet(ctx context.Context, accountID int64) ([]byte, error) {
+	val, err := c.rdb.Get(ctx, zhipuEnvelopeCapKey(accountID)).Bytes()
+	if err == redis.Nil {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return val, nil
+}
+
+func (c *tempUnschedCache) ZhipuEnvelopeStateSet(ctx context.Context, accountID int64, payload []byte, ttl time.Duration) error {
+	if ttl <= 0 {
+		ttl = 24 * time.Hour
+	}
+	return c.rdb.Set(ctx, zhipuEnvelopeCapKey(accountID), payload, ttl).Err()
+}

@@ -26,7 +26,12 @@ func (s *OpenAIGatewayService) doOpenAIUpstream(request *http.Request, proxyURL 
 	if err := applyCodexRequestCompression(request, account); err != nil {
 		return nil, err
 	}
-	return s.httpUpstream.Do(request, proxyURL, account.ID, account.Concurrency)
+	resp, err := s.httpUpstream.Do(request, proxyURL, account.ID, account.Concurrency)
+	if err == nil && resp != nil && resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices &&
+		account != nil && account.IsZhipu() && !isZhipuCountTokensPath(request) {
+		s.rateLimitService.observeZhipuUpstreamSuccess(request.Context(), account)
+	}
+	return resp, err
 }
 
 // doOpenAIAccountTestUpstream 让 OpenAI OAuth 账号测试与真实转发使用同一插件路径。

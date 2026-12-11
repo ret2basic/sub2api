@@ -99,3 +99,74 @@ func TestZhipuRestrictedStore(t *testing.T) {
 	require.NoError(t, err)
 	require.Zero(t, remaining)
 }
+
+func TestAcquireAccountSlotEnvelopeObservedAndElasticBorrow(t *testing.T) {
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+	mr.SetTime(time.Now())
+	cache := NewConcurrencyCache(rdb, 15, 0).(*concurrencyCache)
+	ctx := context.Background()
+	siblings := map[string][]string{
+		"glm-5.4":       {"", "glm-5.3-flash"},
+		"glm-5.3-flash": {"", "glm-5.4"},
+	}
+
+	// 5.4 闲着时，Flash 可以借满总包络（4 路）。
+	for i, id := range []string{"f1", "f2", "f3", "f4"} {
+		ok, total, err := cache.AcquireAccountSlotEnvelopeObserved(ctx, 9, "glm-5.3-flash", 5, siblings["glm-5.3-flash"], 4, id)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Equal(t, i+1, total)
+	}
+	// 第 5 路被总包络 4 挡住，同时返回当前总在途 4。
+	ok, total, err := cache.AcquireAccountSlotEnvelopeObserved(ctx, 9, "glm-5.3-flash", 5, siblings["glm-5.3-flash"], 4, "f5")
+	require.NoError(t, err)
+	require.False(t, ok)
+	require.Equal(t, 4, total)
+
+	// 重入刷新不重复计数。
+	ok, total, err = cache.AcquireAccountSlotEnvelopeObserved(ctx, 9, "glm-5.3-flash", 5, siblings["glm-5.3-flash"], 4, "f1")
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, 4, total)
+
+	// 总包络升到 5 后立刻能放进第 5 路。
+	ok, total, err = cache.AcquireAccountSlotEnvelopeObserved(ctx, 9, "glm-5.3-flash", 5, siblings["glm-5.3-flash"], 5, "f5")
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, 5, total)
+}
+
+func TestZhipuStrikesAndEnvelopeStateStore(t *testing.T) {
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+	cache := &tempUnschedCache{rdb: rdb}
+	ctx := context.Background()
+
+	strikes, err := cache.ZhipuFairUseStrikes(ctx, 17)
+	require.NoError(t, err)
+	require.Zero(t, strikes)
+
+	_, _, err = cache.ZhipuFairUseStrike(ctx, 17, 0, []time.Duration{time.Hour}, 7*24*time.Hour)
+	require.NoError(t, err)
+	strikes, err = cache.ZhipuFairUseStrikes(ctx, 17)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), strikes)
+
+	raw, err := cache.ZhipuEnvelopeStateGet(ctx, 17)
+	require.NoError(t, err)
+	require.Nil(t, raw)
+
+	payload := []byte(`{"offpeak_cap":3,"peak_cap":2}`)
+	require.NoError(t, cache.ZhipuEnvelopeStateSet(ctx, 17, payload, 24*time.Hour))
+	got, err := cache.ZhipuEnvelopeStateGet(ctx, 17)
+	require.NoError(t, err)
+	require.Equal(t, payload, got)
+
+	mr.FastForward(25 * time.Hour)
+	got, err = cache.ZhipuEnvelopeStateGet(ctx, 17)
+	require.NoError(t, err)
+	require.Nil(t, got)
+}

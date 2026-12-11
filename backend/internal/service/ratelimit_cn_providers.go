@@ -536,8 +536,10 @@ func (s *RateLimitService) applyCNProviderReactive429(
 	if !account.IsCNProvider() {
 		return false
 	}
-	// 0) 智谱 1302（请求频率超上限）且额度有余：不停调，只让客户端退避（见 zhipuRateLimitBackoff）。
+	// 0) 智谱 1302（请求频率超上限）且额度有余：不停调，只让客户端退避（见 zhipuRateLimitBackoff）；
+	// 同时触发自适应总包络单号刹车 -1（zhipu_adaptive.go）。
 	if zhipuRateLimitBackoff(account, responseBody) {
+		s.observeZhipuRateLimit1302(ctx, account)
 		slog.Info("zhipu_rate_limit_backoff",
 			"account_id", account.ID,
 			"handling", "no_cooldown_client_retry_after",

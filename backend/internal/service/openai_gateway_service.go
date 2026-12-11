@@ -592,9 +592,12 @@ func NewOpenAIGatewayService(
 		openaiModelTransient:  newOpenAIAccountModelTransientState(openAIModelTransientDefaultMax),
 	}
 	if concurrencyService != nil {
-		// 智谱号全模型合计的在途上限（2026-12-09，zhipu_envelope.go）。
+		// 智谱号全模型合计的在途上限（2026-12-09，zhipu_envelope.go）及自适应满载观测（2026-12-11，zhipu_adaptive.go）。
 		if envelope := newZhipuSlotEnvelope(cfg, rateLimitService); envelope != nil {
 			concurrencyService.SetAccountSlotEnvelope(envelope)
+		}
+		if observer := newZhipuSlotEnvelopeObserver(cfg, rateLimitService); observer != nil {
+			concurrencyService.SetAccountSlotEnvelopeObserver(observer)
 		}
 	}
 	if rateLimitService != nil {

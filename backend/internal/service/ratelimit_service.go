@@ -24,7 +24,10 @@ type RateLimitService struct {
 	zhipuFairUseUntil   map[int64]time.Time
 	zhipuFairUseStrikes map[int64][]time.Time
 	// zhipuRestricted 是单路状态的本地缓存（zhipu_envelope.go），同样由 zhipuFairUseMu 保护。
-	zhipuRestricted       map[int64]zhipuRestrictedEntry
+	zhipuRestricted map[int64]zhipuRestrictedEntry
+	// zhipuAdaptive / zhipuStrikesCache 是自适应总包络与 7 天 1313 计数的本地缓存（zhipu_adaptive.go），由 zhipuFairUseMu 保护。
+	zhipuAdaptive     map[int64]*zhipuAdaptiveEntry
+	zhipuStrikesCache map[int64]zhipuStrikesCacheEntry
 	accountRepo           AccountRepository
 	usageRepo             UsageLogRepository
 	cfg                   *config.Config
@@ -339,6 +342,9 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Acc
 	if isZhipuFairUseLimit(account, statusCode, responseBody) {
 		s.holdZhipuFairUse(ctx, account, headers)
 		return false
+	}
+	if isZhipuOverload1305(account, statusCode, responseBody) {
+		s.observeZhipuOverload1305(ctx, account)
 	}
 	ctx = withTempUnschedulableModel(ctx, requestedModel)
 	// Team 联动熔断必须先于池模式/自定义错误码/临时不可调度的各类早退；

@@ -110,7 +110,7 @@ var (
 	// 智谱号全模型合计上限）。
 	// KEYS[1] = 目标分桶键，KEYS[2] = 账号 Live 槽位键，KEYS[3..] = 一起计数的兄弟分桶键
 	// ARGV[1] = 目标分桶上限，ARGV[2] = 合计上限，ARGV[3] = TTL（秒），ARGV[4] = requestID
-	// 返回 {是否成功, Redis 当前秒}。
+	// 返回 {是否成功, 占槽后的账号总在途数（失败或重入时为当前总在途数）}。
 	acquireEnvelopeScript = redis.NewScript(`
 		redis.replicate_commands()
 		local target = KEYS[1]
@@ -131,27 +131,28 @@ var (
 			end
 		end
 
-		if redis.call('ZSCORE', target, requestID) ~= false then
-			redis.call('ZADD', target, now, requestID)
-			redis.call('EXPIRE', target, ttl)
-			return {1, now}
-		end
-
 		local live = redis.call('ZCARD', liveKey)
-		local scoped = redis.call('ZCARD', target) + live
 		local total = live
 		for i = 1, #KEYS do
 			if i ~= 2 then
 				total = total + redis.call('ZCARD', KEYS[i])
 			end
 		end
+
+		if redis.call('ZSCORE', target, requestID) ~= false then
+			redis.call('ZADD', target, now, requestID)
+			redis.call('EXPIRE', target, ttl)
+			return {1, total}
+		end
+
+		local scoped = redis.call('ZCARD', target) + live
 		if scoped < scopeCap and total < totalCap then
 			redis.call('ZADD', target, now, requestID)
 			redis.call('EXPIRE', target, ttl)
-			return {1, now}
+			return {1, total + 1}
 		end
 
-		return {0, now}
+		return {0, total}
 	`)
 
 	// getCountScript 统计有序集合中的槽位数量并清理过期条目
@@ -729,8 +730,16 @@ func (c *concurrencyCache) AcquireAccountSlotScoped(ctx context.Context, account
 // AcquireAccountSlotEnvelope 在分桶 scope 占槽，同时要求这个账号 scope 和 siblings 各分桶（空串是账号级桶）
 // 加上 Live 槽位的在途数小于 totalCap。scope 为空时退回 AcquireAccountSlot。
 func (c *concurrencyCache) AcquireAccountSlotEnvelope(ctx context.Context, accountID int64, scope string, scopeCap int, siblings []string, totalCap int, requestID string) (bool, error) {
+	acquired, _, err := c.AcquireAccountSlotEnvelopeObserved(ctx, accountID, scope, scopeCap, siblings, totalCap, requestID)
+	return acquired, err
+}
+
+// AcquireAccountSlotEnvelopeObserved 与 AcquireAccountSlotEnvelope 相同，额外返回占槽后（或拒占时）
+// 该账号全模型合计的实时在途数，供自适应包络控制器识别是否触顶满载（2026-12-11）。
+func (c *concurrencyCache) AcquireAccountSlotEnvelopeObserved(ctx context.Context, accountID int64, scope string, scopeCap int, siblings []string, totalCap int, requestID string) (bool, int, error) {
 	if scope == "" {
-		return c.AcquireAccountSlot(ctx, accountID, scopeCap, requestID)
+		acquired, err := c.AcquireAccountSlot(ctx, accountID, scopeCap, requestID)
+		return acquired, 0, err
 	}
 	target := accountSlotKeyScoped(accountID, scope)
 	keys := []string{target, liveAccountSlotKey(accountID)}
@@ -743,11 +752,11 @@ func (c *concurrencyCache) AcquireAccountSlotEnvelope(ctx context.Context, accou
 		seen[key] = struct{}{}
 		keys = append(keys, key)
 	}
-	result, _, err := runScriptInt64Pair(ctx, c.rdb, acquireEnvelopeScript, keys, scopeCap, totalCap, c.slotTTLSeconds, requestID)
+	result, totalInFlight, err := runScriptInt64Pair(ctx, c.rdb, acquireEnvelopeScript, keys, scopeCap, totalCap, c.slotTTLSeconds, requestID)
 	if err != nil {
-		return false, err
+		return false, 0, err
 	}
-	return result == 1, nil
+	return result == 1, int(totalInFlight), nil
 }
 
 // ReleaseAccountSlotScoped 释放分桶槽位；scope 为空时走账号级释放。
